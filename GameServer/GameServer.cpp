@@ -341,6 +341,20 @@ int main(int argc, char* argv[])
 {
 	::SetConsoleOutputCP(CP_UTF8);
 
+	// 로그 전용 스레드 (맨 먼저: 아래에서 찍는 줄도 이 스레드가 씀. 뜨기 전에 찍힌 줄은 목록에 쌓였다가 바로 써짐)
+	//   LogLine은 목록에 넣기만 -> 파일 쓰기가 막혀도 Room 틱은 안 기다림
+	GThreadManager->Launch([]()
+		{
+			LogWriter::Instance().Run();
+		});
+
+	// main이 어디서 return하든(시작 실패 포함) 끝날 때 로그 스레드를 멈춤 (RAII: 지역 변수 소멸자가 자동으로 불림)
+	//   안 멈추면: 전역 소멸 때 ~ThreadManager가 로그 스레드를 Join -> 안 끝나서 프로세스가 멈춤, 남은 줄도 안 써짐
+	struct LogWriterStopper
+	{
+		~LogWriterStopper() { LogWriter::Instance().Stop(); }
+	} logWriterStopper;
+
 	const MoveSendPolicy* monsterSendPolicy = ParseMonsterSendPolicy(argc, argv);
 	if (monsterSendPolicy == nullptr)
 		return -1;
