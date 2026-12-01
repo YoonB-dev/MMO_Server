@@ -190,12 +190,15 @@ static double MeasureCyclesPerUs()
 }
 
 void Room::RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&partLockUs)[7], int64 cpuUs, uint32 cpuStart, uint32 cpuEnd, uint64 viewChanges,
-	uint64 tickCycles, uint64 flushCycles, const FlushStats& flush)
+	uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7])
 {
 	for (int32 i = 0; i < TICK_PART_COUNT; i++)
 	{
 		_tickStats.part[i].Add(partUs[i]);
 		_tickStats.lock[i].Add(partLockUs[i]);
+		_tickStats.logLines[i] += partLog[i].lines;
+		_tickStats.logWait[i].Add(static_cast<int64>(partLog[i].waitUs));
+		_tickStats.logWrite[i].Add(static_cast<int64>(partLog[i].writeUs));
 	}
 
 	if (workUs <= _slowTick.workUs)
@@ -208,6 +211,7 @@ void Room::RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&
 	{
 		_slowTick.partUs[i] = partUs[i];
 		_slowTick.partLockUs[i] = partLockUs[i];
+		_slowTick.partLog[i] = partLog[i];
 	}
 	_slowTick.cpuStart = cpuStart;
 	_slowTick.cpuEnd = cpuEnd;
@@ -239,14 +243,18 @@ void Room::Tick()
 	int64 partLock[TICK_PART_COUNT] = {};
 	int64 partStartUs = NowUs();
 	uint64 lockStartUs = LLockWaitUs;	// ServerCore TLS: 이 스레드가 락을 기다린 시간 누적 (틱은 한 스레드에서 끝까지 돎)
+	LogCost partLog[TICK_PART_COUNT] = {};
+	LogCost logStart = { LLogLines, LLogWaitUs, LLogWriteUs };	// LogLine.h TLS: 이 스레드의 로그 출력 누적 (락 대기와 같은 방식)
 	// [&]: 바깥의 part, partStartUs 등을 참조로 잡음 -> 부를 때마다 바깥 값을 바꾸고 이어서 씀
 	auto mark = [&](int32 index)
 		{
 			const int64 nowUs = NowUs();
 			part[index] = nowUs - partStartUs;
 			partLock[index] = static_cast<int64>(LLockWaitUs - lockStartUs);	// 이 조각에서 락을 기다린 시간
+			partLog[index] = { LLogLines - logStart.lines, LLogWaitUs - logStart.waitUs, LLogWriteUs - logStart.writeUs };	// 이 조각에서 찍은 로그
 			partStartUs = nowUs;
 			lockStartUs = LLockWaitUs;
+			logStart = { LLogLines, LLogWaitUs, LLogWriteUs };
 		};
 
 	if (_tick % TICKS_PER_SECOND == 0)
@@ -285,7 +293,7 @@ void Room::Tick()
 	if (workUs > _workTimeMaxUs)
 		_workTimeMaxUs = workUs;
 	RecordTickCost(static_cast<int64>(workUs), part, partLock, ThreadCpuUs() - cpuStartUs, cpuStart, ::GetCurrentProcessorNumber(),
-		_viewSpawned + _viewDespawned - viewBefore, ThreadCycles() - tickStartCycles, flushCycles, flushStats);
+		_viewSpawned + _viewDespawned - viewBefore, ThreadCycles() - tickStartCycles, flushCycles, flushStats, partLog);
 
 	// 입장 대기 목록: work(틱 일)와 섞이지 않게 기록 다음에. 다음 틱 예약(now) 전에 해야 예약 시각이 이만큼 밀리지 않음
 	DrainPendingEnters();
@@ -338,6 +346,16 @@ void Room::LogStats(uint64 now)
 			line << (any ? ", " : "") << names[i] << " avg " << avgMs(_tickStats.lock[i]) << " max " << (_tickStats.lock[i].maxUs / 1000.0);
 			any = true;
 		}
+		line << ") ms, log (";
+		any = false;	// 로그를 한 줄도 안 찍은 조각은 생략. max = 한 틱의 그 조각에서 로그에 쓴 시간
+		for (int32 i = 0; i < TICK_PART_COUNT; i++)
+		{
+			if (_tickStats.logLines[i] == 0)
+				continue;
+			line << (any ? ", " : "") << names[i] << " " << _tickStats.logLines[i] << " lines wait max " << (_tickStats.logWait[i].maxUs / 1000.0)
+				<< " write max " << (_tickStats.logWrite[i].maxUs / 1000.0);
+			any = true;
+		}
 		line << ") ms";
 	}
 	{
@@ -367,6 +385,19 @@ void Room::LogStats(uint64 now)
 			};
 		line << ", flush sessions " << s.flush.sessions
 			<< ", cpu busy tick " << busyPercent(s.tickCycles, s.workUs) << "%, flush " << busyPercent(s.flushCycles, s.partUs[6]) << "%";
+
+		// 그 틱에서 로그를 찍은 조각만: 줄 수, 락 대기, 출력 시간
+		line << ", log (";
+		any = false;
+		for (int32 i = 0; i < TICK_PART_COUNT; i++)
+		{
+			const LogCost& log = s.partLog[i];
+			if (log.lines == 0)
+				continue;
+			line << (any ? ", " : "") << names[i] << " " << log.lines << " lines wait " << (log.waitUs / 1000.0) << " write " << (log.writeUs / 1000.0);
+			any = true;
+		}
+		line << ") ms";
 	}
 	_tickStats = TickStats{};
 	_slowTick = SlowTick{};

@@ -147,9 +147,18 @@ private:
 	// 틱 하나의 조각별 시간을 10초 통계에 더하고, 이번 10초에서 가장 느린 틱이면 내역을 남김
 	//   partLockUs: 그 조각 동안 이 스레드가 락을 기다린 시간 (ServerCore LLockWaitUs의 앞뒤 차이)
 	struct FlushStats;	// 앞에서 이름만 알림 (정의는 아래 통계 구조체들과 같이). 참조로만 받아서 이걸로 충분
+	// 틱 조각 하나 동안 이 스레드가 LogLine으로 찍은 것 (LogLine.h의 LLog* 앞뒤 차이)
+	//   배열(partLog[7])로 받으려면 크기를 알아야 해서 이름만 알리지 않고 여기서 정의
+	struct LogCost
+	{
+		uint64	lines = 0;
+		uint64	waitUs = 0;		// 락 대기
+		uint64	writeUs = 0;	// cout 출력 + flush
+	};
 	//   tickCycles / flushCycles: 틱 전체 / 송신 동안 이 스레드가 CPU에서 돈 사이클, flush: 송신을 세션별로 잰 결과
+	//   partLog: 조각마다 로그 출력 (줄 수, 락 대기, 출력 시간)
 	void	RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&partLockUs)[7], int64 cpuUs, uint32 cpuStart, uint32 cpuEnd, uint64 viewChanges,
-				uint64 tickCycles, uint64 flushCycles, const FlushStats& flush);
+				uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7]);
 	void	ResetInputCounts();
 	void	UpdatePlayerStats();					// 1초마다 스탯 갱신 (자연 회복)
 	void	SaveAllPlayers();						// 주기 저장: 전원 값을 복사해서 DB 줄로
@@ -244,6 +253,10 @@ private:
 	{
 		Span	part[TICK_PART_COUNT];
 		Span	lock[TICK_PART_COUNT];	// 그중 락을 기다린 시간 (송신이 락 대기인지 WSASend 자체인지 가르려고)
+		// 그중 로그 출력 (틱마다 조각별로 더함 -> 최대는 "한 틱의 그 조각에서 로그에 쓴 시간")
+		uint64	logLines[TICK_PART_COUNT] = {};
+		Span	logWait[TICK_PART_COUNT];
+		Span	logWrite[TICK_PART_COUNT];
 	};
 	// 틱 끝 송신 (FlushSends가 채움 -> 가장 느린 틱 줄에 남김). 세션별 시간은 송신 줄(SendQueue)의 [Send] 줄로 옮김
 	struct FlushStats
@@ -265,6 +278,7 @@ private:
 		uint64	tickCycles = 0;						// 틱 동안 이 스레드가 CPU에서 돈 사이클 (QueryThreadCycleTime 차이)
 		uint64	flushCycles = 0;					// 그중 송신(FlushSends) 동안
 		FlushStats	flush;							// 송신을 세션별로 잰 결과
+		LogCost	partLog[TICK_PART_COUNT];			// 조각마다 로그 출력
 	};
 	double	_cyclesPerUs = 0;		// 쉬지 않고 돌 때 1µs에 몇 사이클 (Start에서 한 번 잼). 사이클 / (시간 x 이 값) = CPU를 쓴 비율
 
