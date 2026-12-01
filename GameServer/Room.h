@@ -106,7 +106,7 @@ public:
 	void	SetMaxDrops(int32 count);					// 바닥 드랍 상한 (Start 전에 main에서 한 번, 0 이하면 기본 500 그대로)
 	void	SetMaxVisiblePlayers(int32 count);			// 보이는 다른 플레이어 상한 (Start 전에 main에서 한 번, 0 이하면 기본 50 그대로)
 	void	Start();				// 첫 틱 예약 (main에서 한 번)
-	void	Enter(PlayerRef player);
+	void	Enter(PlayerRef player);	// DB 줄이 부르는 입구: 다음 틱까지 여유가 있으면 바로, 아니면 입장 대기 목록에
 	void	Leave(PlayerRef player);	// 방에서 빼기 + 저장 요청 (저장할 값을 꺼내야 해서 id가 아니라 Player)
 	void	HandleMoveInput(PlayerRef player, float dirX, float dirZ, uint32 buttons, uint32 seq);
 	void	HandleSkill(PlayerRef player, int32 skillId, uint64 targetId);
@@ -144,6 +144,21 @@ private:
 	uint64	HpSyncIntervalFor(GameObject& object);							// HP바 갱신 간격 (틱). 확장: 종류별 (보스는 길게, 파티원은 매 틱 등)
 	void	Tick();
 	void	LogStats(uint64 now);
+	// 틱 하나의 조각별 시간을 10초 통계에 더하고, 이번 10초에서 가장 느린 틱이면 내역을 남김
+	//   partLockUs: 그 조각 동안 이 스레드가 락을 기다린 시간 (ServerCore LLockWaitUs의 앞뒤 차이)
+	struct FlushStats;	// 앞에서 이름만 알림 (정의는 아래 통계 구조체들과 같이). 참조로만 받아서 이걸로 충분
+	// 틱 조각 하나 동안 이 스레드가 LogLine으로 찍은 것 (LogLine.h의 LLog* 앞뒤 차이)
+	//   배열(partLog[7])로 받으려면 크기를 알아야 해서 이름만 알리지 않고 여기서 정의
+	struct LogCost
+	{
+		uint64	lines = 0;
+		uint64	waitUs = 0;		// 락 대기
+		uint64	writeUs = 0;	// cout 출력 + flush
+	};
+	//   tickCycles / flushCycles: 틱 전체 / 송신 동안 이 스레드가 CPU에서 돈 사이클, flush: 송신을 세션별로 잰 결과
+	//   partLog: 조각마다 로그 출력 (줄 수, 락 대기, 출력 시간)
+	void	RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&partLockUs)[7], int64 cpuUs, uint32 cpuStart, uint32 cpuEnd, uint64 viewChanges,
+				uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7]);
 	void	ResetInputCounts();
 	void	UpdatePlayerStats();					// 1초마다 스탯 갱신 (자연 회복)
 	void	SaveAllPlayers();						// 주기 저장: 전원 값을 복사해서 DB 줄로
@@ -157,8 +172,9 @@ private:
 	static void	CountTargetFail(TargetFailStats& stats, TargetCheck result);
 	void	UpdateViews(const Protocol::S_MOVE& tickMoves);						// 매 틱 끝: 플레이어마다 UpdateView
 	void	UpdateView(const PlayerRef& player, const Protocol::S_MOVE& tickMoves);	// 시야 다시 계산 -> S_DESPAWN, S_SPAWN, S_MOVE를 이 사람에게
+	void	ProcessEnter(PlayerRef player);									// 실제 입장: S_ENTER_GAME + EnterView + 바로 송신 + 입장 구간 기록
+	void	DrainPendingEnters();											// 틱 끝: 입장 대기 목록을 다음 틱 전(ENTER_DEADLINE_US)까지 처리
 	void	EnterView(const PlayerRef& player);								// 입장 즉시: 주변을 나에게, 나를 주변에게 (그 사람의 상한이 남았을 때)
-	int32	CountVisiblePlayers(Player& viewer);							// 지금 보고 있는 다른 플레이어 수 (입장 때만)
 	void	SelectVisiblePlayers(Player& viewer, float x, float z);			// 보일 다른 플레이어를 _viewCandidates에 (상한이면 우선순위 순으로 자름)
 	float	ViewPriority(Player& viewer, Player& other, float distSq, bool wasVisible);	// 작을수록 먼저 보임 (확장: 파티원, 공격 대상 등)
 	uint64	MoveIntervalFor(GameObject& object, float distSq);				// 거리별 이동 전송 간격 (틱). 확장: 객체 종류별 (보스는 매 틱 등)
@@ -169,7 +185,7 @@ private:
 	void	SendMoves(const PlayerRef& player, Protocol::S_MOVE& all);				// 큰 S_MOVE를 나눠서 한 명에게
 	void	SendSpawns(const PlayerRef& player, const Protocol::S_SPAWN& all);	// 큰 S_SPAWN을 나눠서 한 명에게
 	void	SendTo(PlayerRef player, SendBufferRef sendBuffer);	// 큐에 넣기만 (PushSend) + 이번 틱 보낼 목록에 기록
-	void	FlushSends();										// 틱 맨 끝: 목록의 세션마다 FlushSend (WSASend 한 번)
+	void	FlushSends(FlushStats& out);						// 틱 맨 끝: 목록을 송신 줄로 넘김 (WSASend는 SendQueue에서) + 넘긴 수를 out에
 
 private:
 	xunordered_map<uint64, PlayerRef>	_players;	// JobQueue 안에서만 접근 -> 락 없음
@@ -196,7 +212,84 @@ private:
 	float	_loadMonsterArea = 0.f;
 	int32	_loadBossType = 0;		// --load-boss <monster_id>. 0이면 없음
 
+	// 시간 한 종류의 10초 통계 (Room 줄 안에서만 -> 락 없음)
+	struct Span
+	{
+		uint64	count = 0;
+		uint64	sumUs = 0;
+		uint64	maxUs = 0;
+		void	Add(int64 us);		// 음수는 0으로 (DBQueue::JobStats::Add와 같음)
+	};
+	// 입장 구간 다섯 조각: C_ENTER_GAME 받음 -(db)-> 불러옴 -(roomWait)-> Enter 시작 -(run)-> Enter 끝 -(sendWait)-> 송신
+	//   total = 받음 ~ 송신 (서버 안에서 쓴 시간 전부). 클라의 enter_ms - total = 네트워크 + 클라 처리
+	//   sendWait는 입장 응답을 틱 끝에 보내던 때(190d2fe까지)의 값. 지금은 Enter가 바로 보내서 0 (줄 모양은 비교용으로 유지)
+	struct EnterStats
+	{
+		Span	db;
+		Span	roomWait;
+		Span	run;
+		Span	sendWait;
+		Span	total;
+		// Enter 안 (run을 쪼갬) + 바로 송신: ProcessEnter / EnterView에서. [Room] enter cost 줄
+		Span	enterPkt;		// ① _players, Grid에 넣기 + S_ENTER_GAME 만들기
+		Span	select;			// ② SelectVisiblePlayers + 고른 사람을 aroundPkt에
+		Span	notify;			// ③ 주변 플레이어에게 나 알리기 (보이는 플레이어 수는 Player::VisiblePlayerCount로 읽기만)
+		Span	objects;		// ④ 몬스터, 드랍
+		Span	spawnSend;		// ⑤ SendSpawns (나눠 담기 + 직렬화)
+		Span	flush;			// ⑥ FlushSend (WSASend). run에는 안 들어감
+		uint64	notifyOthers = 0;	// ③에서 확인한 주변 플레이어 수 (합)
+	};
+
+	// 입장은 틱 시작부터 이 시각까지만 (다음 틱 5ms 전). 400명이 몰려도 Enter들이 다음 틱을 밀지 않게
+	//   (입장 구간 측정: Enter 400개가 Room 줄을 약 350ms 잡아 틱이 250ms 밀렸음)
+	//   45'000: '는 숫자 구분자 (C++14, 값은 45000)
+	static constexpr int64	ENTER_DEADLINE_US = 45'000;
+	xdeque<PlayerRef>	_pendingEnters;		// 입장 대기 (들어온 순서. 뒤에 넣고 앞에서 빼서 deque)
+
+	// 틱 7조각 (10초 통계): 1초마다 일 / 주기 저장 / 이동 / 몬스터 / 시야 / HP / 송신
+	//   stats, save는 안 한 틱에도 0으로 들어감 -> 평균은 "틱당 평균", 볼 값은 최대
+	static constexpr int32	TICK_PART_COUNT = 7;
+	struct TickStats
+	{
+		Span	part[TICK_PART_COUNT];
+		Span	lock[TICK_PART_COUNT];	// 그중 락을 기다린 시간 (송신이 락 대기인지 WSASend 자체인지 가르려고)
+		// 그중 로그 출력 (틱마다 조각별로 더함 -> 최대는 "한 틱의 그 조각에서 로그에 쓴 시간")
+		uint64	logLines[TICK_PART_COUNT] = {};
+		Span	logWait[TICK_PART_COUNT];
+		Span	logWrite[TICK_PART_COUNT];
+	};
+	// 틱 끝 송신 (FlushSends가 채움 -> 가장 느린 틱 줄에 남김). 세션별 시간은 송신 줄(SendQueue)의 [Send] 줄로 옮김
+	struct FlushStats
+	{
+		int32	sessions = 0;		// 송신 줄로 넘긴 세션 수
+	};
+	// 10초 동안 가장 느린 틱 하나의 내역 (조각별 최대는 서로 다른 틱일 수 있어서 같은 틱의 값을 따로 남김)
+	//   workUs(실제로 흐른 시간)와 cpuUs(이 스레드가 CPU를 쓴 시간)의 차이 = 틱이 일을 못 하고 멈춰 있던 시간
+	struct SlowTick
+	{
+		uint64	tick = 0;
+		int64	workUs = 0;
+		int64	cpuUs = 0;							// GetThreadTimes 차이 (약 15.6ms 단위로만 올라감)
+		int64	partUs[TICK_PART_COUNT] = {};
+		int64	partLockUs[TICK_PART_COUNT] = {};	// 조각마다 그중 락을 기다린 시간
+		uint32	cpuStart = 0;						// 시작할 때 CPU 번호 (시작 로그의 [Server] cpu efficiency class로 P / E코어를 봄)
+		uint32	cpuEnd = 0;							// 끝날 때 CPU 번호
+		uint64	viewChanges = 0;					// 그 틱의 S_SPAWN + S_DESPAWN 항목 수
+		uint64	tickCycles = 0;						// 틱 동안 이 스레드가 CPU에서 돈 사이클 (QueryThreadCycleTime 차이)
+		uint64	flushCycles = 0;					// 그중 송신(FlushSends) 동안
+		FlushStats	flush;							// 송신을 세션별로 잰 결과
+		LogCost	partLog[TICK_PART_COUNT];			// 조각마다 로그 출력
+	};
+	double	_cyclesPerUs = 0;		// 쉬지 않고 돌 때 1µs에 몇 사이클 (Start에서 한 번 잼). 사이클 / (시간 x 이 값) = CPU를 쓴 비율
+
 	// 10초(200틱) 통계 -> LogStats에서 출력 후 0으로
+	TickStats	_tickStats;
+	SlowTick	_slowTick;
+	EnterStats	_enterStats;			// ProcessEnter가 다섯 조각 모두 기록 (입장 응답을 바로 보내서 sendWait는 0, roomWait에 대기 목록 시간 포함)
+	uint64	_enterDeferred = 0;		// 대기 목록으로 간 입장 수
+	uint64	_enterQueueMax = 0;		// 대기 목록이 가장 길었을 때
+	int64	_lastTickStartUs = 0;	// 지난 틱 시작 시각 (NowUs) -> 틱 사이 간격 (0이면 첫 틱)
+	uint64	_intervalMaxUs = 0;		// 가장 길었던 틱 간격 (평균에 묻히는 한 번의 큰 밀림을 보려고)
 	uint64	_workTimeSumUs = 0;		// 틱 처리 시간 합 (마이크로초)
 	uint64	_workTimeMaxUs = 0;		// 가장 오래 걸린 틱
 	uint64	_monsterMovesSent = 0;	// S_MOVE에 넣은 몬스터 항목 수

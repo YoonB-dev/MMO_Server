@@ -7,6 +7,7 @@
 #include "MoveSendPolicy.h"
 #include "GameData.h"
 #include "DBQueue.h"
+#include "SendQueue.h"
 #include "Drop.h"
 #include <cmath>
 #include <limits>
@@ -25,7 +26,7 @@
 //   60초마다  SaveAllPlayers (전원 값을 복사해서 DB 줄로. 틱은 DB를 기다리지 않음)
 //
 // 입장 / 퇴장
-//   DB 줄(LoadCharacter)이 캐릭터를 불러온 뒤 Enter -> S_ENTER_GAME, 시야 안의 객체를 S_SPAWN (나에게 주변, 상한이 남은 주변에게 나)
+//   DB 줄(LoadCharacter)이 캐릭터를 불러온 뒤 Enter (다음 틱이 가까우면 대기 목록 -> 틱 끝에 남는 시간만큼) -> S_ENTER_GAME, 시야 안의 객체를 S_SPAWN (나에게 주변, 상한이 남은 주변에게 나)
 //   끊기면 Leave -> 나를 보던 사람에게 S_DESPAWN + 값을 복사해서 DB 줄(LeaveCharacter)에 저장 요청
 //
 // 시야 (AOI)
@@ -54,9 +55,13 @@ void Room::SetMonsterSendPolicy(const MoveSendPolicy* policy)
 	LogLine() << "[Room] monster send policy: " << policy->Name();
 }
 
+static double MeasureCyclesPerUs();	// 아래 틱 측정 함수들 옆에 정의 (Start가 먼저 나와서 이름만 먼저 알림)
+
 void Room::Start()
 {
 	SpawnMonsters();	// 서버가 열리기 전(main 스레드만 실행 중)이라 바로 호출해도 안전
+	_cyclesPerUs = MeasureCyclesPerUs();	// 워커가 뜨기 전에 한 번 -> 그 뒤로 Room 줄에서 읽기만 (락 없음)
+	LogLine() << "[Room] cpu cycles per us " << _cyclesPerUs << " (busy loop 20ms, base for cpu busy %)";
 
 	const uint64 now = ::GetTickCount64();
 	_nextTickTime = now + TICK_INTERVAL_MS;
@@ -142,12 +147,115 @@ void Room::SpawnMonster(MonsterSpawnData spawn)
 		<< " at (" << spawn.x << ", " << spawn.z << ")";
 }
 
+void Room::Span::Add(int64 us)
+{
+	const uint64 v = static_cast<uint64>((std::max)(us, int64(0)));
+	count++;
+	sumUs += v;
+	maxUs = (std::max)(maxUs, v);
+}
+
+// 이 스레드가 지금까지 CPU에서 돈 시간 (커널 + 사용자, 마이크로초)
+//   FILETIME은 100ns 단위의 64비트 값을 32비트 두 개(High, Low)로 나눠 담음 -> (High << 32) | Low로 합침
+//   Windows는 이 값을 시계 인터럽트(약 15.6ms)마다 올림 -> 100ms 넘게 튄 틱을 가르는 데는 충분, 작은 차이는 못 봄
+static int64 ThreadCpuUs()
+{
+	FILETIME creation, exit, kernel, user;
+	if (::GetThreadTimes(::GetCurrentThread(), &creation, &exit, &kernel, &user) == FALSE)
+		return 0;
+	auto to64 = [](const FILETIME& f) { return (static_cast<int64>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+	return (to64(kernel) + to64(user)) / 10;	// 100ns -> us
+}
+
+// 이 스레드가 지금까지 CPU 위에서 돈 사이클 수 (커널 + 사용자)
+//   GetThreadTimes와 달리 15.6ms 단위가 아니라 사이클 단위로 정확함. OS가 스레드를 밀어낸 동안은 안 셈
+//   Microsoft 문서: 이 값을 시간으로 바꾸지 말 것 -> 시간이 아니라 MeasureCyclesPerUs와 비교한 비율로만 씀
+static uint64 ThreadCycles()
+{
+	ULONG64 cycles = 0;
+	::QueryThreadCycleTime(::GetCurrentThread(), &cycles);
+	return cycles;
+}
+
+// 기준값: 20ms 동안 쉬지 않고 돌면서 1µs에 몇 사이클이 세지는지 (Start에서 한 번)
+//   나중에 "쓴 사이클 / (걸린 시간 x 이 값)"이 100%에 가까우면 그동안 CPU에서 계속 일함, 낮으면 밀려났거나 커널에서 기다림
+static double MeasureCyclesPerUs()
+{
+	const uint64 startCycles = ThreadCycles();
+	const int64 startUs = NowUs();
+	int64 nowUs = startUs;
+	while (nowUs - startUs < 20'000)
+		nowUs = NowUs();
+	return static_cast<double>(ThreadCycles() - startCycles) / static_cast<double>(nowUs - startUs);
+}
+
+void Room::RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&partLockUs)[7], int64 cpuUs, uint32 cpuStart, uint32 cpuEnd, uint64 viewChanges,
+	uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7])
+{
+	for (int32 i = 0; i < TICK_PART_COUNT; i++)
+	{
+		_tickStats.part[i].Add(partUs[i]);
+		_tickStats.lock[i].Add(partLockUs[i]);
+		_tickStats.logLines[i] += partLog[i].lines;
+		_tickStats.logWait[i].Add(static_cast<int64>(partLog[i].waitUs));
+		_tickStats.logWrite[i].Add(static_cast<int64>(partLog[i].writeUs));
+	}
+
+	if (workUs <= _slowTick.workUs)
+		return;		// 이번 10초에서 가장 느린 틱만 남김
+
+	_slowTick.tick = _tick;
+	_slowTick.workUs = workUs;
+	_slowTick.cpuUs = cpuUs;
+	for (int32 i = 0; i < TICK_PART_COUNT; i++)
+	{
+		_slowTick.partUs[i] = partUs[i];
+		_slowTick.partLockUs[i] = partLockUs[i];
+		_slowTick.partLog[i] = partLog[i];
+	}
+	_slowTick.cpuStart = cpuStart;
+	_slowTick.cpuEnd = cpuEnd;
+	_slowTick.viewChanges = viewChanges;
+	_slowTick.tickCycles = tickCycles;
+	_slowTick.flushCycles = flushCycles;
+	_slowTick.flush = flush;
+}
+
 void Room::Tick()
 {
 	_tick++;
 
+	// 틱 사이 간격 최댓값: 200틱 평균은 한 번 300ms 밀려도 51.6ms 정도로 묻힘
+	const int64 tickStartUs = NowUs();
+	if (_lastTickStartUs != 0)
+		_intervalMaxUs = (std::max)(_intervalMaxUs, static_cast<uint64>(tickStartUs - _lastTickStartUs));
+	_lastTickStartUs = tickStartUs;
+
 	// 게임 처리에 걸린 시간 측정 (GetTickCount64는 약 15ms 단위라 짧은 시간은 steady_clock으로)
 	const auto workStart = chrono::steady_clock::now();
+
+	// 틱 조각 측정: 조각 사이마다 시각 한 번 + 스레드 CPU 시간 / CPU 번호 / 시야 변화 수 (측정만, 동작은 그대로)
+	const int64 cpuStartUs = ThreadCpuUs();
+	const uint64 tickStartCycles = ThreadCycles();
+	const uint32 cpuStart = ::GetCurrentProcessorNumber();
+	const uint64 viewBefore = _viewSpawned + _viewDespawned;
+	int64 part[TICK_PART_COUNT] = {};
+	int64 partLock[TICK_PART_COUNT] = {};
+	int64 partStartUs = NowUs();
+	uint64 lockStartUs = LLockWaitUs;	// ServerCore TLS: 이 스레드가 락을 기다린 시간 누적 (틱은 한 스레드에서 끝까지 돎)
+	LogCost partLog[TICK_PART_COUNT] = {};
+	LogCost logStart = { LLogLines, LLogWaitUs, LLogWriteUs };	// LogLine.h TLS: 이 스레드의 로그 출력 누적 (락 대기와 같은 방식)
+	// [&]: 바깥의 part, partStartUs 등을 참조로 잡음 -> 부를 때마다 바깥 값을 바꾸고 이어서 씀
+	auto mark = [&](int32 index)
+		{
+			const int64 nowUs = NowUs();
+			part[index] = nowUs - partStartUs;
+			partLock[index] = static_cast<int64>(LLockWaitUs - lockStartUs);	// 이 조각에서 락을 기다린 시간
+			partLog[index] = { LLogLines - logStart.lines, LLogWaitUs - logStart.waitUs, LLogWriteUs - logStart.writeUs };	// 이 조각에서 찍은 로그
+			partStartUs = nowUs;
+			lockStartUs = LLockWaitUs;
+			logStart = { LLogLines, LLogWaitUs, LLogWriteUs };
+		};
 
 	if (_tick % TICKS_PER_SECOND == 0)
 	{
@@ -155,9 +263,11 @@ void Room::Tick()
 		UpdatePlayerStats();
 		ExpireDrops();
 	}
+	mark(0);	// stats
 
 	if (_tick % _saveIntervalTicks == 0)
 		SaveAllPlayers();
+	mark(1);	// save
 
 	// 이번 틱에 바뀐 이동을 전체 목록(pkt)에 모은 뒤, 플레이어마다 시야 안의 것만 골라서 보냄
 	//   플레이어 먼저 -> 몬스터는 이번 틱에 움직인 플레이어 위치를 보고 판단
@@ -165,15 +275,28 @@ void Room::Tick()
 	Protocol::S_MOVE pkt;
 	pkt.set_server_tick(_tick);
 	UpdatePlayers(pkt);
+	mark(2);	// players
 	UpdateMonsters(pkt);
+	mark(3);	// monsters
 	UpdateViews(pkt);
+	mark(4);	// views
 	FlushHpChanges();	// 시야 다음: 이번 틱에 새로 보인 사람은 S_SPAWN에 지금 HP가 이미 실려 있음
-	FlushSends();		// 맨 끝: 이번 틱(과 지난 틱 이후 잡)에서 쌓인 패킷을 세션마다 WSASend 한 번
+	mark(5);	// hp
+	const uint64 flushStartCycles = ThreadCycles();
+	FlushStats flushStats;	// 틱 안의 지역 변수 (Room 줄 안이라 락 없음). FlushSends가 참조로 받아 채움
+	FlushSends(flushStats);		// 맨 끝: 이번 틱(과 지난 틱 이후 잡)에서 쌓인 패킷을 세션마다 WSASend 한 번
+	const uint64 flushCycles = ThreadCycles() - flushStartCycles;
+	mark(6);	// flush
 
 	const uint64 workUs = chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - workStart).count();
 	_workTimeSumUs += workUs;
 	if (workUs > _workTimeMaxUs)
 		_workTimeMaxUs = workUs;
+	RecordTickCost(static_cast<int64>(workUs), part, partLock, ThreadCpuUs() - cpuStartUs, cpuStart, ::GetCurrentProcessorNumber(),
+		_viewSpawned + _viewDespawned - viewBefore, ThreadCycles() - tickStartCycles, flushCycles, flushStats, partLog);
+
+	// 입장 대기 목록: work(틱 일)와 섞이지 않게 기록 다음에. 다음 틱 예약(now) 전에 해야 예약 시각이 이만큼 밀리지 않음
+	DrainPendingEnters();
 
 	const uint64 now = ::GetTickCount64();
 
@@ -202,7 +325,108 @@ void Room::LogStats(uint64 now)
 		<< ", work avg " << workAvgMs << "ms max " << workMaxMs << "ms"
 		<< ", monster moves " << _monsterMovesSent << " (" << _monsterSendPolicy->Name() << ")"
 		<< ", players " << _players.size() << ", monsters " << _monsters.size()
-		<< ", sent " << _sentPackets << " packets " << (_sentBytes / 1024) << " KB";
+		<< ", sent " << _sentPackets << " packets " << (_sentBytes / 1024) << " KB"
+		<< ", interval max " << (_intervalMaxUs / 1000.0) << "ms";	// 맨 끝에 붙임 -> 앞부분 모양이 그대로라 Run-Load.ps1이 그대로 읽음
+
+	// 틱 7조각 + 가장 느린 틱 (Run-Load.ps1의 [Room] tick 정규식은 "tick (숫자)," 모양이라 아래 두 줄에는 안 걸림)
+	//   LogLine을 이름 있는 변수로 만들어서 for문으로 이어 붙임 -> 블록 끝에서 소멸하며 한 줄로 출력
+	static const char* const names[TICK_PART_COUNT] = { "stats", "save", "players", "monsters", "views", "hp", "flush" };
+	{
+		auto avgMs = [](const Span& s) { return s.count > 0 ? s.sumUs / 1000.0 / s.count : 0.0; };
+		LogLine line;
+		line << "[Room] tick cost (";
+		for (int32 i = 0; i < TICK_PART_COUNT; i++)
+			line << (i > 0 ? ", " : "") << names[i] << " avg " << avgMs(_tickStats.part[i]) << " max " << (_tickStats.part[i].maxUs / 1000.0);
+		line << ") ms, lock wait (";
+		bool any = false;	// 락을 한 번도 안 기다린 조각은 생략
+		for (int32 i = 0; i < TICK_PART_COUNT; i++)
+		{
+			if (_tickStats.lock[i].maxUs == 0)
+				continue;
+			line << (any ? ", " : "") << names[i] << " avg " << avgMs(_tickStats.lock[i]) << " max " << (_tickStats.lock[i].maxUs / 1000.0);
+			any = true;
+		}
+		line << ") ms, log (";
+		any = false;	// 로그를 한 줄도 안 찍은 조각은 생략. max = 한 틱의 그 조각에서 로그에 쓴 시간
+		for (int32 i = 0; i < TICK_PART_COUNT; i++)
+		{
+			if (_tickStats.logLines[i] == 0)
+				continue;
+			line << (any ? ", " : "") << names[i] << " " << _tickStats.logLines[i] << " lines wait max " << (_tickStats.logWait[i].maxUs / 1000.0)
+				<< " write max " << (_tickStats.logWrite[i].maxUs / 1000.0);
+			any = true;
+		}
+		line << ") ms";
+	}
+	{
+		const SlowTick& s = _slowTick;
+		LogLine line;
+		line << "[Room] slowest tick " << s.tick << ": work " << (s.workUs / 1000.0) << "ms, thread cpu " << (s.cpuUs / 1000.0) << "ms"
+			<< ", cpu " << s.cpuStart << " -> " << s.cpuEnd << ", view changes " << s.viewChanges << " (";
+		for (int32 i = 0; i < TICK_PART_COUNT; i++)
+			line << (i > 0 ? ", " : "") << names[i] << " " << (s.partUs[i] / 1000.0);
+		line << ") ms, lock wait (";
+		bool any = false;
+		for (int32 i = 0; i < TICK_PART_COUNT; i++)
+		{
+			if (s.partLockUs[i] == 0)
+				continue;
+			line << (any ? ", " : "") << names[i] << " " << (s.partLockUs[i] / 1000.0);
+			any = true;
+		}
+		line << ") ms";
+
+		// 송신으로 넘긴 세션 수 + CPU를 쓴 비율 (사이클 / (걸린 시간 x 기준값)). 정수 %로 반올림
+		auto busyPercent = [this](uint64 cycles, int64 us)
+			{
+				if (us <= 0 || _cyclesPerUs <= 0)
+					return 0;
+				return static_cast<int32>(100.0 * static_cast<double>(cycles) / (static_cast<double>(us) * _cyclesPerUs) + 0.5);
+			};
+		line << ", flush sessions " << s.flush.sessions
+			<< ", cpu busy tick " << busyPercent(s.tickCycles, s.workUs) << "%, flush " << busyPercent(s.flushCycles, s.partUs[6]) << "%";
+
+		// 그 틱에서 로그를 찍은 조각만: 줄 수, 락 대기, 출력 시간
+		line << ", log (";
+		any = false;
+		for (int32 i = 0; i < TICK_PART_COUNT; i++)
+		{
+			const LogCost& log = s.partLog[i];
+			if (log.lines == 0)
+				continue;
+			line << (any ? ", " : "") << names[i] << " " << log.lines << " lines wait " << (log.waitUs / 1000.0) << " write " << (log.writeUs / 1000.0);
+			any = true;
+		}
+		line << ") ms";
+	}
+	_tickStats = TickStats{};
+	_slowTick = SlowTick{};
+
+	// 입장 구간: 이 10초에 입장(송신까지 끝난 것)이 하나라도 있었을 때만
+	if (_enterStats.total.count > 0)
+	{
+		auto avgMs = [](const Span& s) { return s.count > 0 ? s.sumUs / 1000.0 / s.count : 0.0; };
+		auto maxMs = [](const Span& s) { return s.maxUs / 1000.0; };
+		const EnterStats& e = _enterStats;
+		LogLine() << "[Room] enter " << e.total.count
+			<< " (db avg " << avgMs(e.db) << " max " << maxMs(e.db)
+			<< ", room wait avg " << avgMs(e.roomWait) << " max " << maxMs(e.roomWait)
+			<< ", run avg " << avgMs(e.run) << " max " << maxMs(e.run)
+			<< ", send wait avg " << avgMs(e.sendWait) << " max " << maxMs(e.sendWait)
+			<< ", total avg " << avgMs(e.total) << " max " << maxMs(e.total) << ") ms"
+			<< ", deferred " << _enterDeferred << ", queue max " << _enterQueueMax;	// 맨 끝 -> Run-Load.ps1 정규식은 그대로
+
+		// Enter 비용 쪼개기 (run = ①~⑤, ⑥ flush는 run 밖). 따로 줄을 둬서 위 줄의 정규식에 영향 없음
+		const double perEnter = static_cast<double>(e.total.count);
+		LogLine() << "[Room] enter cost " << e.total.count
+			<< " (enter pkt avg " << avgMs(e.enterPkt) << " max " << maxMs(e.enterPkt)
+			<< ", select avg " << avgMs(e.select) << " max " << maxMs(e.select)
+			<< ", notify avg " << avgMs(e.notify) << " max " << maxMs(e.notify)
+			<< ", objects avg " << avgMs(e.objects) << " max " << maxMs(e.objects)
+			<< ", spawn send avg " << avgMs(e.spawnSend) << " max " << maxMs(e.spawnSend)
+			<< ", flush avg " << avgMs(e.flush) << " max " << maxMs(e.flush) << ") ms"
+			<< ", notify " << (e.notifyOthers / perEnter) << " others per enter";
+	}
 
 	// 시야: 한 명이 지금 보고 있는 객체 수 (AOI 효과를 숫자로 보려고. 지금 순간의 값)
 	if (_players.empty() == false)
@@ -238,6 +462,10 @@ void Room::LogStats(uint64 now)
 	}
 
 	_logStartTime = now;
+	_enterStats = EnterStats{};
+	_enterDeferred = 0;
+	_enterQueueMax = 0;
+	_intervalMaxUs = 0;
 	_workTimeSumUs = 0;
 	_workTimeMaxUs = 0;
 	_monsterMovesSent = 0;
@@ -291,7 +519,6 @@ void Room::BroadcastToViewers(GameObject& object, SendBufferRef sendBuffer)
 //     바로 넣는 이유: 다음 틱까지 기다리면 입장 직후 50ms 동안 내 채팅 / 스킬 같은 이벤트가 주변에 안 감
 void Room::EnterView(const PlayerRef& player)
 {
-	const uint64 myId = player->GetObjectId();
 	const float x = player->GetPosInfo()->x();
 	const float z = player->GetPosInfo()->z();
 	const float enterSq = VIEW_ENTER_RADIUS * VIEW_ENTER_RADIUS;
@@ -299,16 +526,24 @@ void Room::EnterView(const PlayerRef& player)
 	Protocol::S_SPAWN aroundPkt;	// 나에게 보낼 주변 객체들
 	SendBufferRef mePkt;			// 주변에게 보낼 "나" (처음 필요할 때 한 번만 만들고 같은 버퍼를 여러 명에게)
 
+	// Enter 비용 ②~⑤: 구간 사이마다 시각 한 번 (NowUs 한 번이 수십 ns라 결과에 거의 영향 없음)
+	const int64 t0 = NowUs();
 	SelectVisiblePlayers(*player, x, z);	// 입장 직후라 전부 "새로 보임" -> 들어오는 반경 안에서 가까운 순으로 상한까지
 	for (const ViewCandidate& c : _viewCandidates)
 	{
-		player->visible.emplace(c.player->GetObjectId(), ViewEntry{ _tick, _tick });
+		player->AddVisible(*c.player, _tick);
 		*aroundPkt.add_objects() = c.player->GetObjectInfo();
 	}
+	const int64 t1 = NowUs();
 
 	_grid.ForEachPlayer(x, z, VIEW_ENTER_RADIUS, [&](const PlayerRef& other)
 		{
-			if (other == player || DistSq(*other, x, z) > enterSq || CountVisiblePlayers(*other) >= _maxVisiblePlayers)
+			if (other == player || DistSq(*other, x, z) > enterSq)
+				return;
+			// 반경 안인 사람만 셈 (조건 순서는 예전 한 줄짜리 ||와 같음 -> 계산하는 일은 그대로)
+			_enterStats.notifyOthers++;
+			other->CheckVisiblePlayerCount();	// Debug만: 숫자가 맞는지 다시 셈 (Release는 아무것도 안 함)
+			if (other->VisiblePlayerCount() >= _maxVisiblePlayers)	// 숫자 하나 읽기 (예전: 그 사람의 시야 목록 전체를 훑어서 셈)
 				return;
 
 			if (mePkt == nullptr)
@@ -317,16 +552,17 @@ void Room::EnterView(const PlayerRef& player)
 				*pkt.add_objects() = player->GetObjectInfo();
 				mePkt = ClientPacketHandler::MakeSendBuffer(pkt);
 			}
-			other->visible.emplace(myId, ViewEntry{ _tick, _tick });
+			other->AddVisible(*player, _tick);
 			SendTo(other, mePkt);
 		});
+	const int64 t2 = NowUs();
 
 	_grid.ForEachMonster(x, z, VIEW_ENTER_RADIUS, [&](const MonsterRef& monster)
 		{
 			if (DistSq(*monster, x, z) > enterSq)
 				return;
 
-			player->visible.emplace(monster->GetObjectId(), ViewEntry{ _tick, _tick });
+			player->AddVisible(*monster, _tick);
 			*aroundPkt.add_objects() = monster->GetObjectInfo();
 		});
 
@@ -335,12 +571,19 @@ void Room::EnterView(const PlayerRef& player)
 			if (DistSq(*drop, x, z) > enterSq)
 				return;
 
-			player->visible.emplace(drop->GetObjectId(), ViewEntry{ _tick, _tick });
+			player->AddVisible(*drop, _tick);
 			*aroundPkt.add_objects() = drop->GetObjectInfo();
 		});
+	const int64 t3 = NowUs();
 
 	if (aroundPkt.objects_size() > 0)
 		SendSpawns(player, aroundPkt);
+	const int64 t4 = NowUs();
+
+	_enterStats.select.Add(t1 - t0);
+	_enterStats.notify.Add(t2 - t1);
+	_enterStats.objects.Add(t3 - t2);
+	_enterStats.spawnSend.Add(t4 - t3);
 }
 
 // 보일 다른 플레이어를 _viewCandidates에 모음
@@ -385,19 +628,6 @@ void Room::SelectVisiblePlayers(Player& viewer, float x, float z)
 	_viewCandidates.resize(_maxVisiblePlayers);	// 뒤쪽(우선순위 낮은 사람)은 이번 틱에 확인 안 됨 -> 이미 보이던 사람이면 S_DESPAWN
 }
 
-// 이 사람이 지금 보고 있는 다른 플레이어 수 (visible에는 몬스터, 드랍도 섞여 있어서 _players에 있는 id만 셈)
-//   입장(EnterView)에서만 씀 -> 드물어서 매번 세어도 비용이 작음 (따로 개수를 들고 다니면 넣고 빼는 곳마다 맞춰야 함)
-int32 Room::CountVisiblePlayers(Player& viewer)
-{
-	int32 count = 0;
-	for (auto& [id, entry] : viewer.visible)
-	{
-		if (_players.count(id) > 0)
-			count++;
-	}
-	return count;
-}
-
 // 다른 플레이어를 보여 줄 우선순위 점수 (작을수록 먼저). 상한이 꽉 차면 점수가 작은 사람이 큰 사람 자리를 뺏음
 //   ① 작은 시야 안:                거리 - 끈적임(보이던 사람) / 거리(새 사람)
 //   ② 작은 시야 밖, 보이던 사람:   VIEW_TIER_STEP + 거리      -> 밖에서 새로 온 사람에게는 안 밀림 (①이 밀어낼 때는 먼 사람부터)
@@ -436,7 +666,7 @@ void Room::ShowInView(Player& viewer, GameObject& other, float distSq, Protocol:
 	auto it = viewer.visible.find(other.GetObjectId());
 	if (it == viewer.visible.end())
 	{
-		viewer.visible.emplace(other.GetObjectId(), ViewEntry{ _tick, _tick });
+		viewer.AddVisible(other, _tick);
 		*spawnPkt.add_objects() = other.GetObjectInfo();
 		return;
 	}
@@ -505,7 +735,7 @@ void Room::UpdateView(const PlayerRef& player, const Protocol::S_MOVE& tickMoves
 		if (it->second.seenTick != _tick)
 		{
 			despawnPkt.add_object_ids(it->first);
-			it = player->visible.erase(it);
+			it = player->EraseVisible(it);
 		}
 		else
 		{
@@ -524,13 +754,46 @@ void Room::UpdateView(const PlayerRef& player, const Protocol::S_MOVE& tickMoves
 		SendMoves(player, movePkt);
 }
 
+// DB 줄 -> Room 줄 입구. 다음 틱까지 여유가 있고 기다리는 사람이 없으면 바로 (한가할 때는 예전과 같음)
+//   여유가 없으면(다음 틱이 5ms 안) 대기 목록 뒤에 섬 -> 틱 끝 DrainPendingEnters가 남는 시간만큼 처리
+//   기다리는 사람이 있으면 여유가 있어도 뒤에 섬 -> 들어온 순서 유지
+//   대기 중인 사람은 아직 _players에 없음 -> Handle* 핸들러가 전부 _players를 먼저 봐서 그 사람의 요청은 무시됨
 void Room::Enter(PlayerRef player)
+{
+	if (_pendingEnters.empty() && NowUs() < _lastTickStartUs + ENTER_DEADLINE_US)
+	{
+		ProcessEnter(player);
+		return;
+	}
+
+	_pendingEnters.push_back(std::move(player));
+	_enterDeferred++;
+	_enterQueueMax = (std::max)(_enterQueueMax, static_cast<uint64>(_pendingEnters.size()));
+}
+
+// Tick 끝 (work 기록 다음, 다음 틱 예약 전): 다음 틱 5ms 전까지 앞에서부터 입장
+//   done == 0 조건: 틱 일만으로 예산을 넘긴 틱에도 최소 1명은 진행 (입장이 멈추지 않게)
+void Room::DrainPendingEnters()
+{
+	int32 done = 0;
+	while (_pendingEnters.empty() == false && (done == 0 || NowUs() < _lastTickStartUs + ENTER_DEADLINE_US))
+	{
+		PlayerRef player = std::move(_pendingEnters.front());	// 복사 대신 꺼내 옴 (참조 카운트를 올렸다 내리지 않음)
+		_pendingEnters.pop_front();
+		ProcessEnter(player);
+		done++;
+	}
+}
+
+void Room::ProcessEnter(PlayerRef player)
 {
 	// DB 큐가 SetPlayer한 뒤 바로 끊기면, Leave가 이 Enter보다 먼저 줄에 들어갈 수 있음
 	//   그 경우 세션은 이미 연결 끊김 표시라 여기서 막음 (안 막으면 아무도 내보내지 않는 유령 플레이어가 남음)
 	GameSessionRef session = player->GetSession();
 	if (session == nullptr || session->IsConnected() == false)
 		return;
+
+	const int64 startUs = NowUs();	// 입장 구간: DB 줄이 넘긴 뒤 이 줄에서 기다린 시간 + 이 함수의 처리 시간
 
 	const uint64 myId = player->GetObjectId();
 	_players[myId] = player;
@@ -558,9 +821,26 @@ void Room::Enter(PlayerRef player)
 		}
 		SendTo(player, ClientPacketHandler::MakeSendBuffer(pkt));
 	}
+	_enterStats.enterPkt.Add(NowUs() - startUs);	// Enter 비용 ①
 
-	// 2. 시야: 주변을 나에게, 나를 주변에게 (방 전체가 아니라 들어오는 반경 안만)
+	// 2. 시야: 주변을 나에게, 나를 주변에게 (방 전체가 아니라 들어오는 반경 안만). 안에서 ②~⑤를 잼
 	EnterView(player);
+
+	// 3. 입장 응답은 틱 끝을 기다리지 않고 바로 보냄 (내 큐에 쌓인 S_ENTER_GAME + 주변 S_SPAWN을 WSASend 한 번)
+	//   틱 끝 몰아 보내기는 매 틱 생기는 이동 패킷용. 입장은 사람마다 한 번이라 기다린 만큼 입장 지연만 늘어남
+	//   (기준선: 빈 서버 85ms 중 47ms, 몰렸을 때 303ms 중 122ms가 이 대기)
+	//   주변 사람에게 가는 "나"의 S_SPAWN은 그대로 틱 끝에 감 (그 사람들의 이동 패킷과 같이 한 번에)
+	//   틱 끝 FlushSends가 이 세션을 한 번 더 불러도 괜찮음: 큐가 비었거나 보내는 중이면 FlushSend가 아무것도 안 함
+	const int64 doneUs = NowUs();
+	session->FlushSend();
+	_enterStats.flush.Add(NowUs() - doneUs);	// Enter 비용 ⑥ (run에는 안 들어감 -> run은 기준선과 같은 범위)
+
+	// 입장 구간 기록 (송신 대기는 이제 0. 같은 줄 모양을 유지해서 기준선과 바로 비교)
+	_enterStats.db.Add(session->enterLoadedUs - session->enterRecvUs);
+	_enterStats.roomWait.Add(startUs - session->enterLoadedUs);
+	_enterStats.run.Add(doneUs - startUs);
+	_enterStats.sendWait.Add(0);
+	_enterStats.total.Add(doneUs - session->enterRecvUs);
 }
 
 void Room::Leave(PlayerRef player)
@@ -576,7 +856,7 @@ void Room::Leave(PlayerRef player)
 			{
 				if (viewer == player)
 					return;		// 나가는 본인은 제외
-				viewer->visible.erase(id);
+				viewer->EraseVisible(id);
 				SendTo(viewer, sendBuffer);
 			});
 
@@ -586,7 +866,7 @@ void Room::Leave(PlayerRef player)
 	// 방에 없었어도(Enter보다 Leave가 먼저 온 경우) 저장 + 접속 목록 정리는 반드시
 	//   안 보내면 DB 줄의 접속 목록에 계속 남아서 그 계정이 다시 못 들어옴
 	//   값은 지금 복사해서 넘김 (DB 줄은 이 복사본만 봄 -> Player를 같이 만지지 않음)
-	GDBQueue->DoAsync(&DBQueue::LeaveCharacter, player->ToCharacterData());
+	GDBRouter->RequestLeave(player->ToCharacterData());
 }
 
 void Room::SetSaveInterval(uint64 seconds)
@@ -620,7 +900,7 @@ void Room::SetLoadMonsters(int32 count, float area)
 }
 
 // 주기 저장: 전원의 지금 값을 복사해서 한 번에 넘김 (Room 줄은 DB를 기다리지 않음)
-//   Room은 한 줄이라 "주기 저장 복사 -> Leave 복사" 순서로 DB 줄에 들어감 -> 옛 값이 나중 값을 덮어쓰지 않음
+//   Room은 한 줄이라 "주기 저장 복사 -> Leave 복사" 순서로 그 계정의 DB 줄에 들어감 -> 옛 값이 나중 값을 덮어쓰지 않음
 void Room::SaveAllPlayers()
 {
 	if (_players.empty())
@@ -631,7 +911,7 @@ void Room::SaveAllPlayers()
 	for (auto& [id, player] : _players)
 		rows.push_back(player->ToCharacterData());
 
-	GDBQueue->DoAsync(&DBQueue::SaveCharacters, rows);
+	GDBRouter->RequestSave(std::move(rows));	// rows는 여기서 끝이라 복사 대신 move (입구가 계정별로 나눠서 줄마다)
 }
 
 void Room::HandleMoveInput(PlayerRef player, float dirX, float dirZ, uint32 buttons, uint32 seq)
@@ -1126,7 +1406,7 @@ void Room::KillMonster(MonsterRef monster, uint64 killerId)
 	SendBufferRef sendBuffer = ClientPacketHandler::MakeSendBuffer(pkt);
 	ForEachViewer(*monster, [&](const PlayerRef& viewer)
 		{
-			viewer->visible.erase(monsterId);
+			viewer->EraseVisible(monsterId);
 			SendTo(viewer, sendBuffer);
 		});
 
@@ -1246,7 +1526,7 @@ void Room::RemoveDrop(DropRef drop, uint64 pickerId)
 	}
 	ForEachViewer(*drop, [&](const PlayerRef& viewer)
 		{
-			viewer->visible.erase(id);
+			viewer->EraseVisible(id);
 			SendTo(viewer, sendBuffer);
 		});
 	_grid.Remove(drop);	// ForEachViewer가 끝난 뒤에 (도는 중에 칸 목록을 바꾸면 안 됨)
@@ -1536,7 +1816,7 @@ void Room::SendSpawns(const PlayerRef& player, const Protocol::S_SPAWN& all)
 // 방에서 나가는 패킷은 전부 여기를 지남 -> 송신량 통계도 여기서 셈
 //   Room 잡큐 안에서만 불리므로(한 번에 한 스레드) 카운터는 atomic이 아니어도 됨
 //   큐에 넣기만 하고(PushSend) 실제 WSASend는 틱 끝 FlushSends에서 세션마다 한 번
-//     -> 한 틱에 같은 사람에게 패킷이 여러 개 가도 시스템 호출은 한 번 (틱 밖에서 생긴 패킷은 최대 한 틱 늦게 감)
+//     -> 한 틱에 같은 사람에게 패킷이 여러 개 가도 시스템 호출은 한 번 (틱 밖에서 생긴 패킷은 최대 한 틱 늦게 감. 입장 응답은 예외: Room::Enter가 바로 FlushSend)
 void Room::SendTo(PlayerRef player, SendBufferRef sendBuffer)
 {
 	if (GameSessionRef session = player->GetSession())
@@ -1552,15 +1832,16 @@ void Room::SendTo(PlayerRef player, SendBufferRef sendBuffer)
 	}
 }
 
-// 틱 맨 끝: 이번 틱에 PushSend한 세션마다 FlushSend 한 번 (쌓인 패킷을 WSASend 한 번으로)
-//   _pendingFlush가 GameSessionRef(shared_ptr)를 들고 있어서 틱 사이에 끊겨도 세션 객체는 여기까지 살아 있음
-//   끊긴 세션이면 FlushSend가 연결 여부를 보고 그냥 끝남
-void Room::FlushSends()
+// 틱 맨 끝: 이번 틱에 PushSend한 세션 목록을 송신 줄(SendQueue)로 넘김. 실제 FlushSend(WSASend)는 다른 워커 스레드에서
+//   Room 틱은 WSASend를 기다리지 않음 (가끔 세션 몇 개가 수 ms~22ms씩 멈춰서 틱이 120ms까지 튀었음)
+//   _pendingFlush가 GameSessionRef(shared_ptr)를 들고 있어서 틱 사이에 끊겨도 세션 객체는 송신 줄까지 살아 있음
+//   세션별 시간은 송신 줄의 [Send] 줄에 (여기서는 넘긴 세션 수만)
+void Room::FlushSends(FlushStats& out)
 {
+	out.sessions = static_cast<int32>(_pendingFlush.size());
 	for (GameSessionRef& session : _pendingFlush)
-	{
-		session->flushPending = false;
-		session->FlushSend();
-	}
-	_pendingFlush.clear();	// 크기만 0으로 (잡아 둔 메모리는 다음 틱에 재사용)
+		session->flushPending = false;		// Room만 쓰는 값이라 넘기기 전에 Room에서 내림 (다음 틱 SendTo가 다시 목록에 넣음)
+
+	GSendRouter->RequestFlush(std::move(_pendingFlush));	// 목록째 옮김 (shared_ptr 복사 없음)
+	_pendingFlush.clear();	// 옮겨진 뒤 상태를 확실히 빈 목록으로 (다음 틱에 다시 채움)
 }

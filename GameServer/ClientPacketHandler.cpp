@@ -41,6 +41,7 @@ bool Handle_C_ENTER_GAME(PacketSessionRef& session, Protocol::C_ENTER_GAME& pkt)
 		session->Send(ClientPacketHandler::MakeSendBuffer(fail));
 		return true;
 	}
+	gameSession->enterRecvUs = NowUs();	// 입장 구간 시작 (Room::Enter가 입장 응답을 보낼 때까지 -> [Room] enter 통계)
 
 	// 아웃게임 서버가 발급한 Access Token(JWT) 검증. HMAC 계산 한 번이라 이 IOCP 스레드에서 바로 함 (DB 안 씀)
 	const JwtVerifier::Result auth = GJwtVerifier.Verify(pkt.access_token());
@@ -50,9 +51,9 @@ bool Handle_C_ENTER_GAME(PacketSessionRef& session, Protocol::C_ENTER_GAME& pkt)
 		return true;
 	}
 
-	// 캐릭터 불러오기는 DB 큐에서 (IOCP 스레드도 Room 줄도 DB를 기다리지 않게)
+	// 캐릭터 불러오기는 이 계정의 DB 줄에서 (IOCP 스레드도 Room 줄도 DB를 기다리지 않게)
 	//   내 계정 캐릭터인지는 DB가 account_id까지 같이 보고 판단
-	GDBQueue->DoAsync(&DBQueue::LoadCharacter, gameSession, auth.accountId, pkt.character_id());
+	GDBRouter->RequestLoad(gameSession, auth.accountId, pkt.character_id());
 	return true;
 }
 
