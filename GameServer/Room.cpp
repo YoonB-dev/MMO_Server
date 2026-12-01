@@ -177,6 +177,24 @@ static uint64 ThreadCycles()
 	return cycles;
 }
 
+// PC 전체(모든 CPU)가 지금까지 쉰 시간과 전체 시간 (100ns 단위 누적, 모든 CPU 합)
+//   kernel에 idle(쉰 시간)이 포함돼 있음 -> 전체 = kernel + user, 일한 시간 = 전체 - idle
+//   시계 인터럽트(약 15.6ms)마다 올라감 -> 40ms 틱이면 2~3번 갱신. "30%냐 100%냐"를 가르는 데는 충분
+struct SystemTimes
+{
+	uint64	idle = 0;
+	uint64	total = 0;
+};
+
+static SystemTimes ReadSystemTimes()
+{
+	FILETIME idle, kernel, user;
+	if (::GetSystemTimes(&idle, &kernel, &user) == FALSE)
+		return {};	// 모든 멤버 기본값(0) -> 아래에서 차이가 0이라 "모름"(-1)이 됨
+	auto to64 = [](const FILETIME& f) { return (static_cast<uint64>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+	return { to64(idle), to64(kernel) + to64(user) };	// 집합체 초기화: 멤버 순서대로 (idle, total)
+}
+
 // 기준값: 20ms 동안 쉬지 않고 돌면서 1µs에 몇 사이클이 세지는지 (Start에서 한 번)
 //   나중에 "쓴 사이클 / (걸린 시간 x 이 값)"이 100%에 가까우면 그동안 CPU에서 계속 일함, 낮으면 밀려났거나 커널에서 기다림
 static double MeasureCyclesPerUs()
@@ -190,7 +208,7 @@ static double MeasureCyclesPerUs()
 }
 
 void Room::RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&partLockUs)[7], int64 cpuUs, uint32 cpuStart, uint32 cpuEnd, uint64 viewChanges,
-	uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7])
+	uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7], int32 machineBusyPct)
 {
 	for (int32 i = 0; i < TICK_PART_COUNT; i++)
 	{
@@ -219,6 +237,8 @@ void Room::RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&
 	_slowTick.tickCycles = tickCycles;
 	_slowTick.flushCycles = flushCycles;
 	_slowTick.flush = flush;
+	_slowTick.machineBusyPct = machineBusyPct;
+	::GetLocalTime(&_slowTick.at);	// 가장 느린 틱이 바뀔 때만 읽음 (평소 틱에는 비용 없음)
 }
 
 void Room::Tick()
@@ -238,6 +258,7 @@ void Room::Tick()
 	const int64 cpuStartUs = ThreadCpuUs();
 	const uint64 tickStartCycles = ThreadCycles();
 	const uint32 cpuStart = ::GetCurrentProcessorNumber();
+	const SystemTimes sysStart = ReadSystemTimes();	// PC 전체 CPU (다른 프로세스 포함)
 	const uint64 viewBefore = _viewSpawned + _viewDespawned;
 	int64 part[TICK_PART_COUNT] = {};
 	int64 partLock[TICK_PART_COUNT] = {};
@@ -292,8 +313,13 @@ void Room::Tick()
 	_workTimeSumUs += workUs;
 	if (workUs > _workTimeMaxUs)
 		_workTimeMaxUs = workUs;
+	// 틱 동안 PC 전체가 일한 비율. 그동안 값이 한 번도 안 올라갔으면(짧은 틱) 모름(-1)
+	const SystemTimes sysEnd = ReadSystemTimes();
+	const uint64 sysTotal = sysEnd.total - sysStart.total;
+	const int32 machineBusyPct = (sysTotal == 0) ? -1
+		: static_cast<int32>(100 - (sysEnd.idle - sysStart.idle) * 100 / sysTotal);
 	RecordTickCost(static_cast<int64>(workUs), part, partLock, ThreadCpuUs() - cpuStartUs, cpuStart, ::GetCurrentProcessorNumber(),
-		_viewSpawned + _viewDespawned - viewBefore, ThreadCycles() - tickStartCycles, flushCycles, flushStats, partLog);
+		_viewSpawned + _viewDespawned - viewBefore, ThreadCycles() - tickStartCycles, flushCycles, flushStats, partLog, machineBusyPct);
 
 	// 입장 대기 목록: work(틱 일)와 섞이지 않게 기록 다음에. 다음 틱 예약(now) 전에 해야 예약 시각이 이만큼 밀리지 않음
 	DrainPendingEnters();
@@ -398,6 +424,16 @@ void Room::LogStats(uint64 now)
 			any = true;
 		}
 		line << ") ms";
+
+		// 그 틱이 끝난 시각 + 그동안 PC 전체 CPU 사용률 (process.csv의 time, outgame_cores, bots_cores와 맞춰 봄)
+		//   snprintf: %02d = 두 자리, 빈 자리는 0 (9시 -> "09")
+		char at[16];
+		::snprintf(at, sizeof(at), "%02d:%02d:%02d.%03d", s.at.wHour, s.at.wMinute, s.at.wSecond, s.at.wMilliseconds);
+		line << ", at " << at << ", machine cpu ";
+		if (s.machineBusyPct < 0)
+			line << "?";
+		else
+			line << s.machineBusyPct << "%";
 	}
 	_tickStats = TickStats{};
 	_slowTick = SlowTick{};

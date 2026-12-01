@@ -157,8 +157,9 @@ private:
 	};
 	//   tickCycles / flushCycles: 틱 전체 / 송신 동안 이 스레드가 CPU에서 돈 사이클, flush: 송신을 세션별로 잰 결과
 	//   partLog: 조각마다 로그 출력 (줄 수, 락 대기, 출력 시간)
+	//   machineBusyPct: 틱 동안 PC 전체(모든 CPU)가 일한 비율 (-1 = 그동안 값이 안 올라가서 모름)
 	void	RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&partLockUs)[7], int64 cpuUs, uint32 cpuStart, uint32 cpuEnd, uint64 viewChanges,
-				uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7]);
+				uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7], int32 machineBusyPct);
 	void	ResetInputCounts();
 	void	UpdatePlayerStats();					// 1초마다 스탯 갱신 (자연 회복)
 	void	SaveAllPlayers();						// 주기 저장: 전원 값을 복사해서 DB 줄로
@@ -279,6 +280,8 @@ private:
 		uint64	flushCycles = 0;					// 그중 송신(FlushSends) 동안
 		FlushStats	flush;							// 송신을 세션별로 잰 결과
 		LogCost	partLog[TICK_PART_COUNT];			// 조각마다 로그 출력
+		int32	machineBusyPct = -1;				// 틱 동안 PC 전체 CPU 사용률 (다른 프로세스 포함). Room 스레드가 밀려났는지 가르는 값
+		SYSTEMTIME	at = {};						// 틱이 끝난 시각 (Run-Load의 process.csv time 열과 맞춰 봄)
 	};
 	double	_cyclesPerUs = 0;		// 쉬지 않고 돌 때 1µs에 몇 사이클 (Start에서 한 번 잼). 사이클 / (시간 x 이 값) = CPU를 쓴 비율
 
