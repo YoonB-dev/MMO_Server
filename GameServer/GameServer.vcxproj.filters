@@ -63,6 +63,9 @@
     <ClCompile Include="SendQueue.cpp">
       <Filter>Game</Filter>
     </ClCompile>
+    <ClCompile Include="LogWriter.cpp">
+      <Filter>Utils</Filter>
+    </ClCompile>
     <ClCompile Include="Enum.pb.cc">
       <Filter>Packet\Generated</Filter>
     </ClCompile>
@@ -120,6 +123,9 @@
       <Filter>Game</Filter>
     </ClInclude>
     <ClInclude Include="LogLine.h">
+      <Filter>Utils</Filter>
+    </ClInclude>
+    <ClInclude Include="LogWriter.h">
       <Filter>Utils</Filter>
     </ClInclude>
     <ClInclude Include="Enum.pb.h">
