@@ -155,10 +155,28 @@ private:
 		uint64	waitUs = 0;		// 락 대기
 		uint64	writeUs = 0;	// cout 출력 + flush
 	};
+	// views 조각 안을 둘로 나눈 시간 (한 틱 동안 모든 플레이어 합 + 한 명에서 가장 오래 걸린 값)
+	//   재접속 순간 views가 28~72ms인데 Room 스레드는 그중 14~48%만 돎 -> 어느 쪽에서 기다리는지 가름
+	//   한 명의 max가 크면 "한 번 크게 막힘", 합만 고르게 늘면 "여기저기서 조금씩 잠듦"
+	struct ViewCost
+	{
+		int64	selectUs = 0;		// 보일 것 고르기 + 패킷 항목 넣기 (protobuf add_* = 메모리 할당)
+		int64	selectMaxUs = 0;
+		int64	sendUs = 0;			// MakeSendBuffer(직렬화 + 송신 버퍼) + SendTo(세션 큐에 넣기)
+		int64	sendMaxUs = 0;
+
+		void Add(int64 select, int64 send)
+		{
+			selectUs += select;
+			selectMaxUs = (std::max)(selectMaxUs, select);
+			sendUs += send;
+			sendMaxUs = (std::max)(sendMaxUs, send);
+		}
+	};
 	//   tickCycles / flushCycles: 틱 전체 / 송신 동안 이 스레드가 CPU에서 돈 사이클, flush: 송신을 세션별로 잰 결과
-	//   partLog: 조각마다 로그 출력 (줄 수, 락 대기, 출력 시간)
+	//   partLog: 조각마다 로그 출력 (줄 수, 락 대기, 출력 시간), viewCycles: views 조각 동안 돈 사이클 (_viewCost와 같이 저장)
 	void	RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&partLockUs)[7], int64 cpuUs, uint32 cpuStart, uint32 cpuEnd, uint64 viewChanges,
-				uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7]);
+				uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7], uint64 viewCycles);
 	void	ResetInputCounts();
 	void	UpdatePlayerStats();					// 1초마다 스탯 갱신 (자연 회복)
 	void	SaveAllPlayers();						// 주기 저장: 전원 값을 복사해서 DB 줄로
@@ -280,12 +298,15 @@ private:
 		FlushStats	flush;							// 송신을 세션별로 잰 결과
 		LogCost	partLog[TICK_PART_COUNT];			// 조각마다 로그 출력
 		SYSTEMTIME	at = {};						// 틱이 끝난 시각 (Run-Load의 process.csv time 열과 맞춰 봄)
+		ViewCost	view;							// views 조각 안: select / send
+		uint64	viewCycles = 0;						// views 조각 동안 이 스레드가 CPU에서 돈 사이클
 	};
 	double	_cyclesPerUs = 0;		// 쉬지 않고 돌 때 1µs에 몇 사이클 (Start에서 한 번 잼). 사이클 / (시간 x 이 값) = CPU를 쓴 비율
 
 	// 10초(200틱) 통계 -> LogStats에서 출력 후 0으로
 	TickStats	_tickStats;
 	SlowTick	_slowTick;
+	ViewCost	_viewCost;				// 이번 틱의 views 조각 안 (Tick이 UpdateViews 전에 0으로, UpdateView가 한 명씩 더함)
 	EnterStats	_enterStats;			// ProcessEnter가 다섯 조각 모두 기록 (입장 응답을 바로 보내서 sendWait는 0, roomWait에 대기 목록 시간 포함)
 	uint64	_enterDeferred = 0;		// 대기 목록으로 간 입장 수
 	uint64	_enterQueueMax = 0;		// 대기 목록이 가장 길었을 때
