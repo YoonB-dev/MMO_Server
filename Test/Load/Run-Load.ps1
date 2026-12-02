@@ -37,7 +37,13 @@ param(
     [switch]$Boss,          # 보스전 (GameServer --load-boss 2, DummyClient --bot-attack). results.csv에는 열이 따로 없어서 -Label로 구분
     [int]$SaveIntervalSec = 0,  # 주기 저장 간격 (GameServer --save-interval-sec). 0이면 서버 기본값(60초) 그대로
     [int]$Wave = 0,             # 측정 시작 때 한꺼번에 들어오는 두 번째 무리 (0이면 없음)
-    [switch]$WaveReuse          # 두 번째 무리가 첫 무리와 같은 계정(load_1...) = 전원 중복 로그인 (재접속 폭주)
+    [switch]$WaveReuse,         # 두 번째 무리가 첫 무리와 같은 계정(load_1...) = 전원 중복 로그인 (재접속 폭주)
+    # 프로세스 우선순위 실험: 재접속 순간 Room 스레드가 OutGameServer(PBKDF2)와 CPU 차례를 다투는지 확인용
+    #   Realtime은 다른 시스템 스레드까지 밀어내고 관리자 권한이 필요해서 뺌
+    [ValidateSet('Normal', 'AboveNormal', 'High')]
+    [string]$ServerPriority = 'Normal',     # GameServer 프로세스 우선순위
+    [ValidateSet('BelowNormal', 'Normal')]
+    [string]$OutGamePriority = 'Normal'     # OutGameServer 프로세스 우선순위
 )
 
 $ErrorActionPreference = 'Stop'
@@ -93,6 +99,7 @@ $envLines = @(
     "bot args      $botArgs"
     "wave          $(if ($Wave -gt 0) { "$Wave at measure start$(if ($WaveReuse) { ' (same accounts: duplicate logins)' }), args $waveArgs" } else { 'none' })"
     "save interval $saveIntervalUsed s"
+    "priority      server $ServerPriority, outgame $OutGamePriority"
     "players       $Players"
     "monsters      $Monsters (+ data_monster_spawn)$(if ($Boss) { " + boss (type $bossType) at (0, 0)" })"
     "area          +-$Area m"
@@ -143,6 +150,16 @@ try
     $serverExe = Join-Path (Get-BinDir) 'GameServer.exe'
     $server = Get-Process -Name GameServer | Where-Object { $_.Path -eq $serverExe } | Sort-Object StartTime -Descending | Select-Object -First 1
 
+    # OutGameServer: Start-GameServer가 먼저 띄움. 우선순위 실험과 측정(process.csv outgame_cores)에서 같이 씀
+    $outgameExe = Join-Path $repoRoot "OutGameServer\bin\$Configuration\net10.0\OutGameServer.exe"
+    $outgame    = Get-Process -Name OutGameServer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $outgameExe } | Select-Object -First 1
+
+    # 우선순위: 봇 로그인(PBKDF2 폭주) 전에 바꿈. 프로세스의 모든 스레드에 적용됨
+    #   Windows는 준비된 스레드 중 우선순위가 높은 쪽을 먼저 CPU에 올림 (같은 우선순위끼리는 차례대로)
+    $server.PriorityClass = $ServerPriority
+    if ($outgame) { $outgame.PriorityClass = $OutGamePriority }
+    elseif ($OutGamePriority -ne 'Normal') { throw 'OutGameServer process not found (cannot set -OutGamePriority)' }
+
     $null = Start-TestProcess -Name 'bots' -Exe 'DummyClient.exe' -Arguments $botArgs
     $enterTimeout = [math]::Max(60, $Players)   # 가입/로그인(PBKDF2)이 한 명당 수십 ms라 인원에 비례
     Write-Host "  waiting for $Players bots to enter (up to $enterTimeout s) ..."
@@ -167,10 +184,8 @@ try
     $prevTime   = Get-Date
 
     # 같은 PC의 다른 프로세스: 서버가 밀려나는 순간 누가 CPU를 썼는지 (process.csv outgame_cores, bots_cores)
-    #   OutGameServer: 봇 로그인마다 비밀번호 해시(PBKDF2). DummyClient: 첫 무리 + 두 번째 무리(측정 중에 새로 뜸)
-    $outgameExe = Join-Path $repoRoot "OutGameServer\bin\$Configuration\net10.0\OutGameServer.exe"
+    #   OutGameServer: 봇 로그인마다 비밀번호 해시(PBKDF2), $outgame은 서버 시작 직후에 찾아 둠. DummyClient: 첫 무리 + 두 번째 무리(측정 중에 새로 뜸)
     $botExe     = Join-Path (Get-BinDir) 'DummyClient.exe'
-    $outgame    = Get-Process -Name OutGameServer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $outgameExe } | Select-Object -First 1
     $prevOutgameCpu = if ($outgame) { $outgame.TotalProcessorTime } else { [timespan]::Zero }
     $prevBotCpu = @{}   # 프로세스 Id -> 지난 샘플의 TotalProcessorTime (처음 보는 Id = 이번 초에 뜬 프로세스 -> 0부터)
     foreach ($p in @(Get-Process -Name DummyClient -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $botExe }))
