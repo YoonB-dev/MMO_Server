@@ -20,7 +20,7 @@
 #     bots.txt      DummyClient 로그
 #     bots-wave.txt 두 번째 무리 DummyClient 로그 (-Wave일 때만)
 #     outgame.txt   OutGameServer 로그
-#     process.csv   1초마다 서버 프로세스 CPU / 메모리 / 스레드 수 + 같은 PC의 OutGameServer, DummyClient CPU (코어 수)
+#     process.csv   1초마다 서버 프로세스 CPU / 메모리 / 스레드 수 + PC 전체 CPU, 같은 PC의 OutGameServer, DummyClient CPU (코어 수)
 #     summary.txt   측정 구간만 계산한 결과
 #   Docs/LoadTest/results.csv                  실행마다 한 줄 (커밋 대상. -NoRecord면 안 남김)
 param(
@@ -178,6 +178,19 @@ try
         $prevBotCpu[$p.Id] = $p.TotalProcessorTime
     }
 
+    # PC 전체 CPU (process.csv machine_cpu_pct): 모든 CPU가 쉰 시간 / 전체 시간 (100ns 누적, kernel에 idle 포함)
+    #   서버 틱 안에서 재면 PC가 바쁠 때 Room 스레드가 43~200ms 멈춰서(측정이 멈춤을 만듦) 이 스크립트에서 잼
+    #   Add-Type: C# 선언으로 kernel32.dll 함수를 PowerShell에서 부를 수 있게 함 (FILETIME 두 칸 = 64비트 하나라 long으로 받음)
+    if (-not ('Native.SysTimes' -as [type]))
+    {
+        Add-Type -Namespace Native -Name SysTimes -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+'@
+    }
+    $sysIdle = [long]0; $sysKernel = [long]0; $sysUser = [long]0
+    $null = [Native.SysTimes]::GetSystemTimes([ref]$sysIdle, [ref]$sysKernel, [ref]$sysUser)
+    $prevSysIdle = $sysIdle; $prevSysTotal = $sysKernel + $sysUser
+
     # 두 번째 무리: 측정 시작과 동시에 한꺼번에 (첫 무리가 이미 방에 있고, 주기 저장도 도는 중)
     if ($Wave -gt 0)
     {
@@ -214,9 +227,15 @@ try
             $prevBotCpu[$p.Id] = $t
         }
 
+        $null = [Native.SysTimes]::GetSystemTimes([ref]$sysIdle, [ref]$sysKernel, [ref]$sysUser)
+        $sysTotal = ($sysKernel + $sysUser) - $prevSysTotal
+        $machinePct = if ($sysTotal -gt 0) { 100 - ($sysIdle - $prevSysIdle) * 100 / $sysTotal } else { 0 }
+        $prevSysIdle = $sysIdle; $prevSysTotal = $sysKernel + $sysUser
+
         $samples.Add([pscustomobject]@{
             sec            = $sec
             time           = $now.ToString('HH:mm:ss.fff')     # 서버 [Room] slowest tick의 at과 맞춰 봄
+            machine_cpu_pct = [math]::Round($machinePct, 1)    # PC 전체 (서버 + OutGameServer + 봇 + 그 밖의 모든 프로세스)
             cpu_cores      = [math]::Round($used, 3)
             cpu_pct        = [math]::Round($used / $cores * 100, 2)
             outgame_cores  = [math]::Round($outgameUsed, 3)
