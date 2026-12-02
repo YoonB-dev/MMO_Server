@@ -20,7 +20,7 @@
 #     bots.txt      DummyClient 로그
 #     bots-wave.txt 두 번째 무리 DummyClient 로그 (-Wave일 때만)
 #     outgame.txt   OutGameServer 로그
-#     process.csv   1초마다 서버 프로세스 CPU / 메모리 / 스레드 수
+#     process.csv   1초마다 서버 프로세스 CPU / 메모리 / 스레드 수 + PC 전체 CPU, 같은 PC의 OutGameServer, DummyClient CPU (코어 수)
 #     summary.txt   측정 구간만 계산한 결과
 #   Docs/LoadTest/results.csv                  실행마다 한 줄 (커밋 대상. -NoRecord면 안 남김)
 param(
@@ -37,7 +37,13 @@ param(
     [switch]$Boss,          # 보스전 (GameServer --load-boss 2, DummyClient --bot-attack). results.csv에는 열이 따로 없어서 -Label로 구분
     [int]$SaveIntervalSec = 0,  # 주기 저장 간격 (GameServer --save-interval-sec). 0이면 서버 기본값(60초) 그대로
     [int]$Wave = 0,             # 측정 시작 때 한꺼번에 들어오는 두 번째 무리 (0이면 없음)
-    [switch]$WaveReuse          # 두 번째 무리가 첫 무리와 같은 계정(load_1...) = 전원 중복 로그인 (재접속 폭주)
+    [switch]$WaveReuse,         # 두 번째 무리가 첫 무리와 같은 계정(load_1...) = 전원 중복 로그인 (재접속 폭주)
+    # 프로세스 우선순위 실험: 재접속 순간 Room 스레드가 OutGameServer(PBKDF2)와 CPU 차례를 다투는지 확인용
+    #   Realtime은 다른 시스템 스레드까지 밀어내고 관리자 권한이 필요해서 뺌
+    [ValidateSet('Normal', 'AboveNormal', 'High')]
+    [string]$ServerPriority = 'Normal',     # GameServer 프로세스 우선순위
+    [ValidateSet('BelowNormal', 'Normal')]
+    [string]$OutGamePriority = 'Normal'     # OutGameServer 프로세스 우선순위
 )
 
 $ErrorActionPreference = 'Stop'
@@ -93,6 +99,7 @@ $envLines = @(
     "bot args      $botArgs"
     "wave          $(if ($Wave -gt 0) { "$Wave at measure start$(if ($WaveReuse) { ' (same accounts: duplicate logins)' }), args $waveArgs" } else { 'none' })"
     "save interval $saveIntervalUsed s"
+    "priority      server $ServerPriority, outgame $OutGamePriority"
     "players       $Players"
     "monsters      $Monsters (+ data_monster_spawn)$(if ($Boss) { " + boss (type $bossType) at (0, 0)" })"
     "area          +-$Area m"
@@ -143,6 +150,16 @@ try
     $serverExe = Join-Path (Get-BinDir) 'GameServer.exe'
     $server = Get-Process -Name GameServer | Where-Object { $_.Path -eq $serverExe } | Sort-Object StartTime -Descending | Select-Object -First 1
 
+    # OutGameServer: Start-GameServer가 먼저 띄움. 우선순위 실험과 측정(process.csv outgame_cores)에서 같이 씀
+    $outgameExe = Join-Path $repoRoot "OutGameServer\bin\$Configuration\net10.0\OutGameServer.exe"
+    $outgame    = Get-Process -Name OutGameServer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $outgameExe } | Select-Object -First 1
+
+    # 우선순위: 봇 로그인(PBKDF2 폭주) 전에 바꿈. 프로세스의 모든 스레드에 적용됨
+    #   Windows는 준비된 스레드 중 우선순위가 높은 쪽을 먼저 CPU에 올림 (같은 우선순위끼리는 차례대로)
+    $server.PriorityClass = $ServerPriority
+    if ($outgame) { $outgame.PriorityClass = $OutGamePriority }
+    elseif ($OutGamePriority -ne 'Normal') { throw 'OutGameServer process not found (cannot set -OutGamePriority)' }
+
     $null = Start-TestProcess -Name 'bots' -Exe 'DummyClient.exe' -Arguments $botArgs
     $enterTimeout = [math]::Max(60, $Players)   # 가입/로그인(PBKDF2)이 한 명당 수십 ms라 인원에 비례
     Write-Host "  waiting for $Players bots to enter (up to $enterTimeout s) ..."
@@ -166,6 +183,29 @@ try
     $prevCpu    = $server.TotalProcessorTime
     $prevTime   = Get-Date
 
+    # 같은 PC의 다른 프로세스: 서버가 밀려나는 순간 누가 CPU를 썼는지 (process.csv outgame_cores, bots_cores)
+    #   OutGameServer: 봇 로그인마다 비밀번호 해시(PBKDF2), $outgame은 서버 시작 직후에 찾아 둠. DummyClient: 첫 무리 + 두 번째 무리(측정 중에 새로 뜸)
+    $botExe     = Join-Path (Get-BinDir) 'DummyClient.exe'
+    $prevOutgameCpu = if ($outgame) { $outgame.TotalProcessorTime } else { [timespan]::Zero }
+    $prevBotCpu = @{}   # 프로세스 Id -> 지난 샘플의 TotalProcessorTime (처음 보는 Id = 이번 초에 뜬 프로세스 -> 0부터)
+    foreach ($p in @(Get-Process -Name DummyClient -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $botExe }))
+    {
+        $prevBotCpu[$p.Id] = $p.TotalProcessorTime
+    }
+
+    # PC 전체 CPU (process.csv machine_cpu_pct): 모든 CPU가 쉰 시간 / 전체 시간 (100ns 누적, kernel에 idle 포함)
+    #   서버 틱 안에서 재면 PC가 바쁠 때 Room 스레드가 43~200ms 멈춰서(측정이 멈춤을 만듦) 이 스크립트에서 잼
+    #   Add-Type: C# 선언으로 kernel32.dll 함수를 PowerShell에서 부를 수 있게 함 (FILETIME 두 칸 = 64비트 하나라 long으로 받음)
+    if (-not ('Native.SysTimes' -as [type]))
+    {
+        Add-Type -Namespace Native -Name SysTimes -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+'@
+    }
+    $sysIdle = [long]0; $sysKernel = [long]0; $sysUser = [long]0
+    $null = [Native.SysTimes]::GetSystemTimes([ref]$sysIdle, [ref]$sysKernel, [ref]$sysUser)
+    $prevSysIdle = $sysIdle; $prevSysTotal = $sysKernel + $sysUser
+
     # 두 번째 무리: 측정 시작과 동시에 한꺼번에 (첫 무리가 이미 방에 있고, 주기 저장도 도는 중)
     if ($Wave -gt 0)
     {
@@ -182,11 +222,39 @@ try
         $server.Refresh()
         $now     = Get-Date
         $cpuTime = $server.TotalProcessorTime
-        $used    = ($cpuTime - $prevCpu).TotalSeconds / ($now - $prevTime).TotalSeconds   # 코어 몇 개분을 썼나
+        $elapsed = ($now - $prevTime).TotalSeconds
+        $used    = ($cpuTime - $prevCpu).TotalSeconds / $elapsed   # 코어 몇 개분을 썼나
+
+        $outgameUsed = 0
+        if ($outgame -and -not $outgame.HasExited)
+        {
+            $outgame.Refresh()
+            $outgameUsed = ($outgame.TotalProcessorTime - $prevOutgameCpu).TotalSeconds / $elapsed
+            $prevOutgameCpu = $outgame.TotalProcessorTime
+        }
+
+        $botSec = 0
+        foreach ($p in @(Get-Process -Name DummyClient -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $botExe }))
+        {
+            $t = $p.TotalProcessorTime
+            $prev = if ($prevBotCpu.ContainsKey($p.Id)) { $prevBotCpu[$p.Id] } else { [timespan]::Zero }
+            $botSec += ($t - $prev).TotalSeconds
+            $prevBotCpu[$p.Id] = $t
+        }
+
+        $null = [Native.SysTimes]::GetSystemTimes([ref]$sysIdle, [ref]$sysKernel, [ref]$sysUser)
+        $sysTotal = ($sysKernel + $sysUser) - $prevSysTotal
+        $machinePct = if ($sysTotal -gt 0) { 100 - ($sysIdle - $prevSysIdle) * 100 / $sysTotal } else { 0 }
+        $prevSysIdle = $sysIdle; $prevSysTotal = $sysKernel + $sysUser
+
         $samples.Add([pscustomobject]@{
             sec            = $sec
+            time           = $now.ToString('HH:mm:ss.fff')     # 서버 [Room] slowest tick의 at과 맞춰 봄
+            machine_cpu_pct = [math]::Round($machinePct, 1)    # PC 전체 (서버 + OutGameServer + 봇 + 그 밖의 모든 프로세스)
             cpu_cores      = [math]::Round($used, 3)
             cpu_pct        = [math]::Round($used / $cores * 100, 2)
+            outgame_cores  = [math]::Round($outgameUsed, 3)
+            bots_cores     = [math]::Round($botSec / $elapsed, 3)
             working_set_mb = [math]::Round($server.WorkingSet64 / 1MB, 1)
             private_mb     = [math]::Round($server.PrivateMemorySize64 / 1MB, 1)
             threads        = $server.Threads.Count

@@ -190,7 +190,7 @@ static double MeasureCyclesPerUs()
 }
 
 void Room::RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&partLockUs)[7], int64 cpuUs, uint32 cpuStart, uint32 cpuEnd, uint64 viewChanges,
-	uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7])
+	uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7], uint64 viewCycles)
 {
 	for (int32 i = 0; i < TICK_PART_COUNT; i++)
 	{
@@ -219,6 +219,11 @@ void Room::RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&
 	_slowTick.tickCycles = tickCycles;
 	_slowTick.flushCycles = flushCycles;
 	_slowTick.flush = flush;
+	_slowTick.view = _viewCost;
+	_slowTick.viewCycles = viewCycles;
+	// 가장 느린 틱이 바뀔 때만 읽음. work 측정이 끝난 뒤라 틱 시간에 안 들어감
+	//   PC 전체 CPU(GetSystemTimes)는 여기서 재지 않음: PC가 바쁠 때 틱 안에서 부르면 Room 스레드가 43~200ms 못 돎 -> Run-Load가 서버 밖에서 잼
+	::GetLocalTime(&_slowTick.at);
 }
 
 void Room::Tick()
@@ -278,7 +283,10 @@ void Room::Tick()
 	mark(2);	// players
 	UpdateMonsters(pkt);
 	mark(3);	// monsters
+	_viewCost = ViewCost{};		// 값 초기화: 멤버를 전부 기본값(0)으로. UpdateView가 한 명씩 더함
+	const uint64 viewStartCycles = ThreadCycles();	// 사이클(시스템 호출)은 views 앞뒤로만. 사람마다 부르지 않음
 	UpdateViews(pkt);
+	const uint64 viewCycles = ThreadCycles() - viewStartCycles;
 	mark(4);	// views
 	FlushHpChanges();	// 시야 다음: 이번 틱에 새로 보인 사람은 S_SPAWN에 지금 HP가 이미 실려 있음
 	mark(5);	// hp
@@ -293,7 +301,7 @@ void Room::Tick()
 	if (workUs > _workTimeMaxUs)
 		_workTimeMaxUs = workUs;
 	RecordTickCost(static_cast<int64>(workUs), part, partLock, ThreadCpuUs() - cpuStartUs, cpuStart, ::GetCurrentProcessorNumber(),
-		_viewSpawned + _viewDespawned - viewBefore, ThreadCycles() - tickStartCycles, flushCycles, flushStats, partLog);
+		_viewSpawned + _viewDespawned - viewBefore, ThreadCycles() - tickStartCycles, flushCycles, flushStats, partLog, viewCycles);
 
 	// 입장 대기 목록: work(틱 일)와 섞이지 않게 기록 다음에. 다음 틱 예약(now) 전에 해야 예약 시각이 이만큼 밀리지 않음
 	DrainPendingEnters();
@@ -398,6 +406,16 @@ void Room::LogStats(uint64 now)
 			any = true;
 		}
 		line << ") ms";
+
+		// 그 틱이 끝난 시각 (process.csv의 time, machine_cpu_pct, outgame_cores, bots_cores와 맞춰 봄)
+		//   snprintf: %02d = 두 자리, 빈 자리는 0 (9시 -> "09")
+		char at[16];
+		::snprintf(at, sizeof(at), "%02d:%02d:%02d.%03d", s.at.wHour, s.at.wMinute, s.at.wSecond, s.at.wMilliseconds);
+
+		// views 조각 안: select(고르기 + 항목 넣기) / send(MakeSendBuffer + SendTo), 합과 한 명 최대 + views 동안 CPU를 쓴 비율
+		line << ", views (select " << (s.view.selectUs / 1000.0) << " max " << (s.view.selectMaxUs / 1000.0)
+			<< ", send " << (s.view.sendUs / 1000.0) << " max " << (s.view.sendMaxUs / 1000.0) << ") ms busy " << busyPercent(s.viewCycles, s.partUs[4]) << "%";
+		line << ", at " << at;
 	}
 	_tickStats = TickStats{};
 	_slowTick = SlowTick{};
@@ -697,6 +715,7 @@ void Room::UpdateViews(const Protocol::S_MOVE& tickMoves)
 //   보내는 순서: S_DESPAWN -> S_SPAWN -> S_MOVE (새로 보인 것은 S_SPAWN에 지금 위치가 있어서 S_MOVE에 안 넣음)
 void Room::UpdateView(const PlayerRef& player, const Protocol::S_MOVE& tickMoves)
 {
+	const int64 startUs = NowUs();	// 측정: select / send 두 조각 (NowUs는 시스템 호출이 아니라 가벼움)
 	const float x = player->GetPosInfo()->x();
 	const float z = player->GetPosInfo()->z();
 	const float enterSq = VIEW_ENTER_RADIUS * VIEW_ENTER_RADIUS;
@@ -746,12 +765,14 @@ void Room::UpdateView(const PlayerRef& player, const Protocol::S_MOVE& tickMoves
 	_viewSpawned += spawnPkt.objects_size();
 	_viewDespawned += despawnPkt.object_ids_size();
 
+	const int64 sendStartUs = NowUs();
 	if (despawnPkt.object_ids_size() > 0)
 		SendTo(player, ClientPacketHandler::MakeSendBuffer(despawnPkt));
 	if (spawnPkt.objects_size() > 0)
 		SendSpawns(player, spawnPkt);
 	if (movePkt.moves_size() > 0)
 		SendMoves(player, movePkt);
+	_viewCost.Add(sendStartUs - startUs, NowUs() - sendStartUs);
 }
 
 // DB 줄 -> Room 줄 입구. 다음 틱까지 여유가 있고 기다리는 사람이 없으면 바로 (한가할 때는 예전과 같음)
