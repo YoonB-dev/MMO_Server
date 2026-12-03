@@ -6,7 +6,7 @@
 #include "AuthClient.h"
 
 // 접속 확인용 더미 클라이언트: N명이 아웃게임 서버에 로그인 -> 게임 서버에 접속해서 토큰으로 입장하고, 1초마다 C_PING -> S_PING 왕복 시간 출력
-//   DummyClient.exe [--count N] [--ip 127.0.0.1] [--port 7777] [--account-prefix dummy] [--auth-host localhost] [--auth-port 7100] [--token T] [--character-id N] [--no-ping] [--input-test] [--move-test] [--monster-log] [--chase-test] [--turn-test] [--flee-test] [--attack-test] [--ranged-test] [--dodge-test] [--death-test] [--chat-test] [--chat-reply] [--pickup-test] [--move-item-test] [--party-invite] [--party-reject-test] [--party-invite-in-party] [--party-reply accept|decline] [--party-leave-at N] [--bot] [--bot-attack] [--area M]
+//   DummyClient.exe [--count N] [--ip 127.0.0.1] [--port 7777] [--account-prefix dummy] [--auth-host localhost] [--auth-port 7100] [--token T] [--character-id N] [--no-ping] [--input-test] [--move-test] [--monster-log] [--chase-test] [--turn-test] [--flee-test] [--attack-test] [--ranged-test] [--dodge-test] [--death-test] [--chat-test] [--chat-reply] [--pickup-test] [--move-item-test] [--party-invite] [--party-reject-test] [--party-invite-in-party] [--party-reply accept|decline] [--party-leave-at N] [--party-kick-at N] [--bot] [--bot-attack] [--area M]
 //   부하 테스트(Test/Load/Run-Load.ps1)는 --bot --area 100 --no-ping (보스전은 -Boss -> --bot-attack 추가)
 //   인자 없이 실행하면 3명, 127.0.0.1:7777, ping 사용 (Test/Run-Test.ps1에서 옵션을 넘겨서 사용)
 static const int32 IOCP_THREAD_COUNT = 2;
@@ -42,6 +42,7 @@ struct ClientOptions
 	bool	partyInviteInParty = false;	// partyInvite와 같지만 내가 파티에 들어간 뒤에만 보냄
 	PartyReply	partyReply = PartyReply::None;	// 초대 팝업을 받으면 바로 수락 / 거절 (없으면 답 안 함)
 	int32	partyLeaveAt = 0;	// 파티가 이 인원 이상이 되면 한 번 탈퇴 (0 = 안 함)
+	int32	partyKickAt = 0;	// 파티가 이 인원 이상이 되면 한 번 강퇴 요청 묶음 (0 = 안 함)
 	bool	bot = false;		// 부하 테스트: 무작위 지점을 계속 돌아다님 + 패킷마다 찍는 로그 끔
 	bool	botAttack = false;	// 보스전 부하 테스트: 봇이 보스에게 가서 멈추고 계속 기본 공격 (--bot도 같이 켜짐)
 	float	area = 100.f;		// 봇이 돌아다니는 범위 ±area (m)
@@ -130,6 +131,8 @@ ClientOptions ParseOptions(int argc, char* argv[])
 		}
 		else if (arg == "--party-leave-at" && hasValue)
 			options.partyLeaveAt = ::atoi(argv[++i]);
+		else if (arg == "--party-kick-at" && hasValue)
+			options.partyKickAt = ::atoi(argv[++i]);
 		else if (arg == "--bot")
 			options.bot = true;
 		else if (arg == "--bot-attack")
@@ -169,6 +172,7 @@ int main(int argc, char* argv[])
 	GPartyInviteInParty = options.partyInviteInParty;
 	GPartyReply = options.partyReply;
 	GPartyLeaveAt = options.partyLeaveAt;
+	GPartyKickAt = options.partyKickAt;
 	GBot = options.bot || options.botAttack;	// 보스 공격 봇도 봇 (로그 끔, 보스를 못 봤을 때는 돌아다님)
 	GBotArea = options.area;
 	GBotAttack = options.botAttack;

@@ -43,6 +43,13 @@ static void SendPartyInvite(PacketSessionRef& session, uint64 targetId)
 	session->Send(ServerPacketHandler::MakeSendBuffer(pkt));
 }
 
+static void SendPartyKick(PacketSessionRef& session, uint64 targetId)
+{
+	Protocol::C_PARTY_KICK pkt;
+	pkt.set_target_id(targetId);
+	session->Send(ServerPacketHandler::MakeSendBuffer(pkt));
+}
+
 // S_SPAWN에서 처음 본 다른 플레이어를 줄에 세움. --party-reject-test는 첫 사람으로 거절 묶음을 바로 보냄
 //   묶음 4개는 같은 세션에서 차례로 Room 줄에 들어가서 순서가 그대로 지켜짐:
 //   자기 자신(SELF) -> 없는 id(TARGET_NOT_FOUND) -> X(INVITE_SENT, 쿨타임 시작) -> 바로 X 또(COOLDOWN: 쿨타임 검사가 "상대 바쁨"보다 먼저)
@@ -973,6 +980,18 @@ bool Handle_S_PARTY_INFO(PacketSessionRef& session, Protocol::S_PARTY_INFO& pkt)
 		Protocol::C_PARTY_LEAVE leavePkt;	// 빈 메시지. MakeSendBuffer가 T&로 받아서 임시 객체 C_PARTY_LEAVE()는 못 넘김 -> 지역 변수
 		session->Send(ServerPacketHandler::MakeSendBuffer(leavePkt));
 		Log(ClientIdOf(session), "C_PARTY_LEAVE sent");
+	}
+
+	// --party-kick-at N: 파티가 N명 이상이 되면 한 번: 자기 자신 -> 없는 id -> 마지막 파티원 (파티장이면 SELF, NOT_FOUND, 성공 / 파티원이면 NOT_LEADER x3)
+	//   같은 세션에서 보낸 패킷은 보낸 순서대로 Room 줄에 들어가서 결과 순서가 항상 같음
+	if (GPartyKickAt > 0 && me->partyKickSent == false && pkt.party_id() != 0 && pkt.members_size() >= GPartyKickAt)
+	{
+		me->partyKickSent = true;
+		const uint64 lastId = pkt.members(pkt.members_size() - 1).object_id();
+		SendPartyKick(session, me->myId);
+		SendPartyKick(session, PARTY_NOT_FOUND_ID);
+		SendPartyKick(session, lastId);
+		Log(ClientIdOf(session), "C_PARTY_KICK sent x3 last=" + to_string(lastId));
 	}
 	return true;
 }

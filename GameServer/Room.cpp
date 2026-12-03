@@ -2019,6 +2019,46 @@ void Room::HandlePartyLeave(PlayerRef player)
 	SendNoParty(player);
 }
 
+// C_PARTY_KICK: 파티장이 파티원을 내보냄 -> 대상에게 KICKED + "파티 없음", 남은 사람에게 S_PARTY_INFO (1명 남으면 해체)
+//   검사 순서: 내가 파티 없음(화면 맞춰 줌) -> 파티장 아님 -> 자기 자신(탈퇴를 쓰면 됨) -> 대상이 내 파티에 없음
+//   시야는 안 봄 (파티 창에서 누름. 파티원은 멀리 있어도 됨)
+//   대상이 보낸 초대는 그대로 둠: 파티원은 초대를 못 보내서, 남아 있다면 파티에 들기 전에 보낸 "같이 파티를 만들자" 초대
+void Room::HandlePartyKick(PlayerRef player, uint64 targetId)
+{
+	const uint64 myId = player->GetObjectId();
+	if (_players.count(myId) == 0)
+		return;		// 줄에 들어오기 전에 나감
+
+	Party* party = _partyManager.FindParty(player->partyId);
+	if (party == nullptr)
+	{
+		SendNoParty(player);	// 클라 화면이 늦음 (그사이 해체 등) -> 맞춰 줌
+		return;
+	}
+
+	PlayerRef target = FindPlayer(targetId);
+	Protocol::PartyResult reject = Protocol::PARTY_RESULT_NONE;
+	if (party->leaderId != myId)
+		reject = Protocol::PARTY_RESULT_NOT_LEADER;
+	else if (targetId == myId)
+		reject = Protocol::PARTY_RESULT_SELF;
+	else if (target == nullptr || target->partyId != party->partyId)
+		reject = Protocol::PARTY_RESULT_TARGET_NOT_FOUND;	// 그사이 나갔거나 우리 파티가 아님
+
+	if (reject != Protocol::PARTY_RESULT_NONE)
+	{
+		LogLine() << "[Party] reject kick: player " << myId << " -> " << targetId << ", reason " << Protocol::PartyResult_Name(reject);
+		SendPartyResult(player, reject, targetId, "", 0);
+		return;
+	}
+
+	// 로그는 RemoveFromParty 전에: 해체되면 party가 가리키던 자리가 사라짐 -> 이 뒤로 party를 쓰지 않음
+	LogLine() << "[Party] player " << targetId << " kicked from party " << party->partyId << " by " << myId;
+	RemoveFromParty(target);
+	SendPartyResult(target, Protocol::PARTY_RESULT_KICKED, myId, player->GetObjectInfo().name(), 0);
+	SendNoParty(target);
+}
+
 // 초대 만료: 번호가 같은 초대가 아직 있으면 지우고 양쪽에 EXPIRED
 //   이미 답했거나 새 초대로 바뀌었으면 TakeInvite가 false -> 아무것도 안 함
 //   그사이 나간 사람은 FindPlayer가 못 찾아서 그 사람에게는 안 보냄 (RevivePlayer와 같은 방식)
@@ -2093,7 +2133,7 @@ void Room::CancelPartyInvitesOf(uint64 playerId)
 
 // 파티에서 빼기. 남은 사람 2명 이상: (파티장이 나갔으면 이어받고) 남은 전원에게 S_PARTY_INFO
 //   1명만 남음: 해체 -> 그 사람에게 "파티 없음"
-//   부르는 곳: 끊김(Leave), 탈퇴(HandlePartyLeave). 확장: 추방은 파티장 검사 + 이 함수 + 대상에게 SendNoParty
+//   부르는 곳: 끊김(Leave), 탈퇴(HandlePartyLeave), 강퇴(HandlePartyKick)
 void Room::RemoveFromParty(const PlayerRef& player)
 {
 	Party* party = _partyManager.FindParty(player->partyId);

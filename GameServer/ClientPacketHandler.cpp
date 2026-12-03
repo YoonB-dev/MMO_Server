@@ -155,3 +155,15 @@ bool Handle_C_PARTY_LEAVE(PacketSessionRef& session, Protocol::C_PARTY_LEAVE& pk
 	GRoom->DoAsync(&Room::HandlePartyLeave, player);
 	return true;
 }
+
+bool Handle_C_PARTY_KICK(PacketSessionRef& session, Protocol::C_PARTY_KICK& pkt)
+{
+	GameSessionRef gameSession = static_pointer_cast<GameSession>(session);
+	PlayerRef player = gameSession->GetPlayer();
+	if (player == nullptr)
+		return false;	// 아직 입장 안 한 세션
+
+	// 파티장 검사, 파티원 확인은 Room 줄에서 (파티 목록은 Room 안에서만 만짐)
+	GRoom->DoAsync(&Room::HandlePartyKick, player, pkt.target_id());
+	return true;
+}

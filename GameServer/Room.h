@@ -121,6 +121,7 @@ public:
 	void	HandlePartyInvite(PlayerRef player, uint64 targetId);									// C_PARTY_INVITE
 	void	HandlePartyInviteReply(PlayerRef player, uint64 inviteId, bool accept);					// C_PARTY_INVITE_REPLY
 	void	HandlePartyLeave(PlayerRef player);														// C_PARTY_LEAVE
+	void	HandlePartyKick(PlayerRef player, uint64 targetId);										// C_PARTY_KICK
 
 	// 몬스터 AI가 쓰는 조회/알림 (Room JobQueue 안, 틱 도중에만 호출)
 	PlayerRef	FindPlayer(uint64 objectId);
