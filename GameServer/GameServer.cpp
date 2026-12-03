@@ -292,6 +292,19 @@ int32 ParseMaxVisiblePlayers(int argc, char* argv[])
 	return count;
 }
 
+// GameServer.exe [--party-invite-expire-sec N]  (파티 초대 만료, 기본 30초. 테스트에서 기다리지 않으려고 짧게)
+//   안 주면 0 -> Room이 기본값을 그대로 둠
+uint64 ParsePartyInviteExpireSec(int argc, char* argv[])
+{
+	uint64 seconds = 0;
+	for (int32 i = 1; i + 1 < argc; i++)
+	{
+		if (string(argv[i]) == "--party-invite-expire-sec")
+			seconds = static_cast<uint64>(::atoi(argv[i + 1]));
+	}
+	return seconds;
+}
+
 // GameServer.exe [--inventory-size N]  (인벤토리 칸 수, 기본 20. 테스트에서 작게 줘서 칸이 없으면 못 줍는지 확인)
 //   워커 스레드가 뜨기 전에 한 번만 바꿈 -> 이후 여러 스레드가 읽기만 해서 안전
 void ApplyInventorySize(int argc, char* argv[])
@@ -389,6 +402,7 @@ int main(int argc, char* argv[])
 	GRoom->SetDropLifetime(ParseDropLifetimeSec(argc, argv));
 	GRoom->SetMaxDrops(ParseMaxDrops(argc, argv));
 	GRoom->SetMaxVisiblePlayers(ParseMaxVisiblePlayers(argc, argv));
+	GRoom->SetPartyInviteExpire(ParsePartyInviteExpireSec(argc, argv));
 	ApplyInventorySize(argc, argv);
 	ApplyLoadMonsterOptions(argc, argv);
 	ApplyLoadBossOption(argc, argv);

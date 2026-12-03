@@ -54,6 +54,13 @@ powershell -ExecutionPolicy Bypass -File .\Test\Run-Test.ps1 -All
 | `PlayerDeath` | (몬스터 데미지를 100으로 덮어씀) 맞아 죽으면 S_DIE revive=5000, 몬스터는 포기(dead), 죽은 동안 이동/공격은 dead로 거절, 5초 뒤 (0, 0)에서 부활(S_REVIVE hp=100, MP 50) |
 | `EnterGameAuth` | 입장 토큰 검증: 로그인한 토큰 2명 입장(서버 `[DB] loaded character`) + 직접 만든 토큰 대조군 통과. 위조(sub만 바꿈)/다른 키/alg none/빈 토큰은 `error=1`, 만료는 `error=2`. 실패한 토큰은 DB까지 안 가고, 연결은 유지 |
 | `CharacterSave` | (서버 `--save-interval-sec 2`) A가 이동 후 멈춤 -> 주기 저장(`[DB] saved 1 character(s)`). B가 같은 계정으로 입장하면 A가 끊기고(`[Login] duplicate login`) A의 저장이 끝난 뒤 B가 A의 위치에서 시작. B 종료 후 C가 재접속해도 같은 위치 |
+| `PartyInvite` | (서버 `--party-invite-expire-sec 2`) A가 B를 초대 -> B에게 팝업(`S_PARTY_INVITE` expire_ms=2000), A에게 `INVITE_SENT` -> 답이 없으면 2초 뒤 양쪽에 `EXPIRED` (서버 `[Party] invite N expired`) |
+| `PartyInviteReject` | 초대 거절 이유: 자기 자신 `SELF`, 없는 id `TARGET_NOT_FOUND`, 1초 안에 또 `COOLDOWN`, 다른 초대를 받는 중 `TARGET_BUSY`. 거절은 팝업을 안 만들고, 초대한 사람도 초대를 받을 수 있음 |
+| `PartyForm` | A가 본 사람을 차례로 초대, B 4명은 바로 수락 -> 3명까지 들어와 4명(파티장 A, 전원 `S_PARTY_INFO members=4`), 4번째 초대는 `PARTY_FULL`. 이어서 C가 모두를 초대: A 파티 4명은 `TARGET_IN_PARTY`, 남은 1명은 수락해서 번호가 다른 새 파티 |
+| `PartyDecline` | B가 바로 거절 -> A에게 `DECLINED`(거절한 사람 이름 포함), 양쪽 다 `S_PARTY_INFO` 없음 |
+| `PartyNotLeader` | B가 A의 파티원이 된 뒤 A, C를 초대 -> 둘 다 `NOT_LEADER` (팝업 없음). 파티장 A의 초대는 C에게 감 |
+| `PartyDisconnect` | 4명 파티에서 파티장 A가 끊김 -> 가장 먼저 들어온 B가 파티장(남은 3명에게 `S_PARTY_INFO members=3`). C 2명도 끊겨 B 혼자 남으면 해체 -> B에게 `S_PARTY_INFO party=0` (서버 `[Party] party N disbanded`) |
+| `PartyInviteCancel` | (서버 `--party-invite-expire-sec 5`) 초대한 A가 끊김 -> B에게 `CANCELED`. 다음 초대를 받은 B가 끊김 -> 보낸 C에게 `CANCELED`. 만료 시간이 지나도 `EXPIRED` 없음 (옛 타이머는 번호표로 무시) |
 | `AuthFlow` | 아웃게임 서버: 가입(201 / 중복 409 / 형식 400) -> 로그인 실패 401(틀린 비밀번호와 없는 아이디가 같은 응답) -> 로그인(JWT claims iss/aud/sub, 15분) -> refresh 회전 -> 옛 refresh 재사용 시 401 + 계정 토큰 전부 폐기 -> logout 뒤 refresh 401 |
 
 ## 시나리오 추가
@@ -116,6 +123,10 @@ DummyClient.exe [--count N] [--ip 127.0.0.1] [--port 7777] [--account-prefix dum
 | `--ranged-test` | 끔 | 가장 가까운 몬스터 쪽으로 걸어가 10m에서 멈추고, 멈춤이 적용되면 원거리 스킬(2번)을 두 번 연달아 보냄 (`RANGED_TEST shot`) |
 | `--dodge-test` | 끔 | `--chase-test` 후 나를 노린 몬스터 예고(S_SKILL cast > 0)를 받으면 바로 몬스터 반대 방향으로 달림 (`DODGE`) |
 | `--death-test` | 끔 | `--chase-test` 후 내가 죽으면(S_DIE id가 나) 죽은 상태에서 이동 1개 + 기본 공격 1개를 보냄 (`DEAD_INPUT sent`) |
+| `--party-invite` | 끔 | S_SPAWN으로 본 다른 플레이어를 S_PING마다 한 명씩 파티 초대 (1.5초 간격, 한 사람에 한 번. ping을 끄면 안 보냄) |
+| `--party-invite-in-party` | 끔 | `--party-invite`와 같지만 내가 파티에 들어간 뒤(S_PARTY_INFO party > 0)에만 보냄 (파티원 초대 = `NOT_LEADER` 확인용) |
+| `--party-reply accept\|decline` | 답 안 함 | 초대 팝업(S_PARTY_INVITE)을 받으면 바로 수락 / 거절 (`C_PARTY_INVITE_REPLY`). 없으면 답하지 않아서 서버가 만료시킴 |
+| `--party-reject-test` | 끔 | 처음 본 다른 플레이어 X로 파티 초대 묶음: 자기 자신 -> 없는 id -> X -> 바로 X 또 (`SELF`, `TARGET_NOT_FOUND`, `INVITE_SENT`, `COOLDOWN`) |
 
 로그 형식은 `[Client <번호>] <내용>`이고, 한 줄씩 통째로 출력돼서 여러 세션이 동시에 찍어도 섞이지 않는다.
 새 동작(예: 이동)을 테스트하려면 DummyClient에 옵션을 추가하고 `-Arguments`로 넘긴다.

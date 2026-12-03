@@ -45,6 +45,13 @@
 //   몬스터 공격은 AI가 정함 (Monster::UpdateChase -> StartAttack: BroadcastSkill로 예고 -> UpdateAttack: 판정 -> HitPlayer)
 //   플레이어 HP 0 -> KillPlayer (시체로 남음, S_DIE) -> 5초 뒤 RevivePlayer (시작 위치, S_REVIVE)
 //   -> HitMonster: HP 0이면 KillMonster (S_DIE, 보상, 리스폰 예약), 아니면 Monster::OnDamaged (어그로)
+//
+// 파티 (C_PARTY_INVITE -> HandlePartyInvite). 자료는 _partyManager (Party.h, id만 다룸), 찾기 / 보내기는 Room
+//   검사(자기 자신, 내 시야에 없음, 1초 쿨타임, 파티장 아님, 가득, 상대가 파티 중, 상대가 다른 초대를 받는 중)
+//   -> 초대 저장(번호표) + 만료 DoTimer -> 받은 사람에게 S_PARTY_INVITE(팝업), 보낸 사람에게 S_PARTY_RESULT. 답이 없으면 만료 때 양쪽에 EXPIRED
+//   답장(C_PARTY_INVITE_REPLY -> HandlePartyInviteReply): 번호표 확인 -> 거절이면 A에게 DECLINED
+//   -> 수락이면 다시 검사 -> A가 파티장인 파티를 만들거나 A의 파티에 추가 -> 파티원 전원에게 S_PARTY_INFO (클라는 이 목록으로 이름표 색)
+//   끊기면(Leave) 걸린 초대 취소(상대에게 CANCELED) + 파티에서 빠짐 (파티장은 members[0]이 이어받음, 1명 남으면 해체 -> party_id 0)
 
 // main에서 생성 (전역 변수 초기화 시점에는 ServerCore의 GMemory가 아직 없을 수 있음)
 RoomRef GRoom;
@@ -882,6 +889,11 @@ void Room::Leave(PlayerRef player)
 			});
 
 		_grid.Remove(player);	// ForEachViewer가 끝난 뒤에 (도는 중에 칸 목록을 바꾸면 안 됨)
+
+		// 파티: 걸린 초대 취소 + 파티에서 뺌
+		//   _players에서 지운 뒤라 SendPartyInfo가 만드는 목록에 나는 안 들어감
+		CancelPartyInvitesOf(id);
+		RemoveFromParty(player);
 	}
 
 	// 방에 없었어도(Enter보다 Leave가 먼저 온 경우) 저장 + 접속 목록 정리는 반드시
@@ -1865,4 +1877,241 @@ void Room::FlushSends(FlushStats& out)
 
 	GSendRouter->RequestFlush(std::move(_pendingFlush));	// 목록째 옮김 (shared_ptr 복사 없음)
 	_pendingFlush.clear();	// 옮겨진 뒤 상태를 확실히 빈 목록으로 (다음 틱에 다시 채움)
+}
+
+// ==================== 파티 ====================
+
+// 0 이하(인자를 안 줌)면 기본값 그대로 (기본값은 Room 안에만)
+void Room::SetPartyInviteExpire(uint64 seconds)
+{
+	if (seconds > 0)
+		_partyInviteExpireMs = seconds * 1000;
+}
+
+// C_PARTY_INVITE: 검사 -> 초대 저장 + 만료 예약 -> 받은 사람에게 팝업(S_PARTY_INVITE), 보낸 사람에게 결과(S_PARTY_RESULT)
+//   검사 순서: 입력 자체가 틀림(자기 자신, 없는 / 안 보이는 대상) -> 쿨타임 -> 내 상태(파티장인가, 가득) -> 상대 상태(파티 중, 다른 초대를 받는 중)
+//   거절은 쿨타임을 안 씀 (채팅과 같음)
+void Room::HandlePartyInvite(PlayerRef player, uint64 targetId)
+{
+	const uint64 myId = player->GetObjectId();
+	if (_players.count(myId) == 0)
+		return;		// 줄에 들어오기 전에 나감
+
+	PlayerRef target = FindPlayer(targetId);
+	Party* myParty = _partyManager.FindParty(player->partyId);	// 파티가 없으면(0) nullptr
+	Protocol::PartyResult reject = Protocol::PARTY_RESULT_NONE;
+	if (targetId == myId)
+		reject = Protocol::PARTY_RESULT_SELF;
+	else if (target == nullptr || player->visible.count(targetId) == 0)
+		reject = Protocol::PARTY_RESULT_TARGET_NOT_FOUND;	// 우클릭 전제: 내 화면에 보이는 사람만. 끊긴 사람과 같은 응답
+	else if (_tick < player->partyInviteReadyTick)
+		reject = Protocol::PARTY_RESULT_COOLDOWN;
+	else if (myParty != nullptr && myParty->leaderId != myId)
+		reject = Protocol::PARTY_RESULT_NOT_LEADER;			// 파티원은 초대 못 함
+	else if (myParty != nullptr && _partyManager.IsFull(*myParty))
+		reject = Protocol::PARTY_RESULT_PARTY_FULL;
+	else if (target->partyId != 0)
+		reject = Protocol::PARTY_RESULT_TARGET_IN_PARTY;	// 같은 파티원을 다시 초대해도 여기
+	else if (_partyManager.FindInviteFor(targetId) != nullptr)
+		reject = Protocol::PARTY_RESULT_TARGET_BUSY;
+
+	if (reject != Protocol::PARTY_RESULT_NONE)
+	{
+		LogLine() << "[Party] reject invite: player " << myId << " -> " << targetId << ", reason " << Protocol::PartyResult_Name(reject);
+		SendPartyResult(player, reject, targetId, "", 0);	// 이름은 안 실음 (안 보이는 사람의 이름이 새지 않게)
+		return;
+	}
+	player->partyInviteReadyTick = _tick + PARTY_INVITE_COOLDOWN_TICKS;
+
+	const uint64 inviteId = _partyManager.AddInvite(myId, targetId);
+	DoTimer(_partyInviteExpireMs, &Room::ExpirePartyInvite, targetId, inviteId);	// 둘 다 id (값 복사)로: 30초 동안 Player를 붙잡지 않음
+
+	Protocol::S_PARTY_INVITE pkt;
+	pkt.set_invite_id(inviteId);
+	pkt.set_inviter_id(myId);
+	pkt.set_inviter_name(player->GetObjectInfo().name());
+	pkt.set_expire_ms(static_cast<int32>(_partyInviteExpireMs));
+	SendTo(target, ClientPacketHandler::MakeSendBuffer(pkt));
+
+	SendPartyResult(player, Protocol::PARTY_RESULT_INVITE_SENT, targetId, target->GetObjectInfo().name(), inviteId);
+	LogLine() << "[Party] invite " << inviteId << ": " << myId << " -> " << targetId;
+}
+
+// C_PARTY_INVITE_REPLY: 번호표 확인 -> 초대 꺼냄 -> 거절이면 A에게 DECLINED
+//   수락이면 초대한 뒤 바뀌었을 수 있는 것을 다시 검사 -> 결성(또는 A의 파티에 추가) -> 파티원 전원에게 S_PARTY_INFO
+void Room::HandlePartyInviteReply(PlayerRef player, uint64 inviteId, bool accept)
+{
+	const uint64 myId = player->GetObjectId();
+	if (_players.count(myId) == 0)
+		return;		// 줄에 들어오기 전에 나감
+
+	PartyInvite invite;
+	if (_partyManager.TakeInvite(myId, inviteId, invite) == false)
+	{
+		SendPartyResult(player, Protocol::PARTY_RESULT_EXPIRED, 0, "", inviteId);	// 이미 만료 / 취소된 번호: 팝업 닫기
+		return;
+	}
+	PlayerRef inviter = FindPlayer(invite.inviterId);
+
+	if (accept == false)
+	{
+		LogLine() << "[Party] invite " << inviteId << " declined";
+		if (inviter != nullptr)
+			SendPartyResult(inviter, Protocol::PARTY_RESULT_DECLINED, myId, player->GetObjectInfo().name(), inviteId);
+		return;
+	}
+
+	// 수락: 다시 검사 (초대와 수락 사이 최대 30초 동안 다른 일이 먼저 처리됐을 수 있음)
+	//   fail은 A에게 보낼 이유, B에게는 CANCELED (가득이면 둘 다 PARTY_FULL)
+	Party* party = nullptr;
+	Protocol::PartyResult fail = Protocol::PARTY_RESULT_NONE;
+	if (inviter == nullptr)
+		fail = Protocol::PARTY_RESULT_CANCELED;				// 방어용: A가 나가면 초대가 지워져서 위 TakeInvite에서 EXPIRED로 끝남
+	else if (player->partyId != 0)
+		fail = Protocol::PARTY_RESULT_TARGET_IN_PARTY;		// B가 그사이 다른 사람을 초대해서 자기 파티를 만듦
+	else
+	{
+		party = _partyManager.FindParty(inviter->partyId);
+		if (party != nullptr && party->leaderId != invite.inviterId)
+			fail = Protocol::PARTY_RESULT_NOT_LEADER;		// A가 그사이 다른 파티의 파티원이 됨
+		else if (party != nullptr && _partyManager.IsFull(*party))
+			fail = Protocol::PARTY_RESULT_PARTY_FULL;		// 초대를 여러 개 보내서 먼저 수락한 사람들로 가득 참
+	}
+	if (fail != Protocol::PARTY_RESULT_NONE)
+	{
+		LogLine() << "[Party] accept failed: invite " << inviteId << ", reason " << Protocol::PartyResult_Name(fail);
+		const Protocol::PartyResult mine = (fail == Protocol::PARTY_RESULT_PARTY_FULL) ? fail : Protocol::PARTY_RESULT_CANCELED;
+		SendPartyResult(player, mine, invite.inviterId, "", inviteId);
+		if (inviter != nullptr)
+			SendPartyResult(inviter, fail, myId, "", inviteId);
+		return;
+	}
+
+	// 결성: A가 파티가 없으면 A를 파티장으로 새로 만듦 -> B를 넣음. partyId는 members와 같이 바꿈 (불변식)
+	if (party == nullptr)
+	{
+		party = &_partyManager.CreateParty(invite.inviterId);
+		inviter->partyId = party->partyId;
+	}
+	_partyManager.AddMember(*party, myId);
+	player->partyId = party->partyId;
+
+	LogLine() << "[Party] party " << party->partyId << " joined by " << myId
+		<< " (leader " << party->leaderId << ", members " << party->members.size() << ")";
+	SendPartyInfo(*party);
+}
+
+// 초대 만료: 번호가 같은 초대가 아직 있으면 지우고 양쪽에 EXPIRED
+//   이미 답했거나 새 초대로 바뀌었으면 TakeInvite가 false -> 아무것도 안 함
+//   그사이 나간 사람은 FindPlayer가 못 찾아서 그 사람에게는 안 보냄 (RevivePlayer와 같은 방식)
+void Room::ExpirePartyInvite(uint64 inviteeId, uint64 inviteId)
+{
+	PartyInvite invite;
+	if (_partyManager.TakeInvite(inviteeId, inviteId, invite) == false)
+		return;
+
+	LogLine() << "[Party] invite " << inviteId << " expired";
+	PlayerRef inviter = FindPlayer(invite.inviterId);
+	if (inviter != nullptr)
+		SendPartyResult(inviter, Protocol::PARTY_RESULT_EXPIRED, inviteeId, "", inviteId);
+	PlayerRef invitee = FindPlayer(inviteeId);
+	if (invitee != nullptr)
+		SendPartyResult(invitee, Protocol::PARTY_RESULT_EXPIRED, invite.inviterId, "", inviteId);	// 이 번호의 팝업을 닫음
+}
+
+// S_PARTY_RESULT 한 명에게. 이름은 부르는 쪽이 정함 (모르거나 실으면 안 되면 "")
+void Room::SendPartyResult(const PlayerRef& to, Protocol::PartyResult result, uint64 otherId, const string& otherName, uint64 inviteId)
+{
+	Protocol::S_PARTY_RESULT pkt;
+	pkt.set_result(result);
+	pkt.set_other_id(otherId);
+	pkt.set_other_name(otherName);
+	pkt.set_invite_id(inviteId);
+	SendTo(to, ClientPacketHandler::MakeSendBuffer(pkt));
+}
+
+// S_PARTY_INFO: 목록 전체를 파티원 전원에게 (패킷 하나를 만들어 같은 버퍼를 여러 명에게)
+//   members는 항상 접속 중 (끊기면 Leave에서 빠짐). 못 찾은 사람을 빼는 건 방어용
+//   level은 보낸 순간의 값 (확장: GiveExp에서 레벨업한 사람이 파티 중이면 다시 보냄)
+void Room::SendPartyInfo(const Party& party)
+{
+	Protocol::S_PARTY_INFO pkt;
+	pkt.set_party_id(party.partyId);
+	pkt.set_leader_id(party.leaderId);
+
+	xvector<PlayerRef> online;
+	for (uint64 memberId : party.members)
+	{
+		PlayerRef member = FindPlayer(memberId);
+		if (member == nullptr)
+			continue;
+		Protocol::PartyMember* out = pkt.add_members();
+		out->set_object_id(memberId);
+		out->set_name(member->GetObjectInfo().name());
+		out->set_level(member->GetLevel());
+		online.push_back(member);
+	}
+
+	SendBufferRef sendBuffer = ClientPacketHandler::MakeSendBuffer(pkt);
+	for (const PlayerRef& member : online)
+		SendTo(member, sendBuffer);
+}
+
+// 나가는 사람이 받은 초대 / 보낸 초대를 지우고 상대에게 CANCELED
+//   만료 타이머는 그대로 둠: 나중에 울려도 TakeInvite가 번호를 못 찾아서 아무것도 안 함 (번호표)
+void Room::CancelPartyInvitesOf(uint64 playerId)
+{
+	xvector<PartyInvite> canceled;
+	_partyManager.TakeInvitesOf(playerId, canceled);
+	for (const PartyInvite& invite : canceled)
+	{
+		const uint64 otherId = (invite.inviterId == playerId) ? invite.inviteeId : invite.inviterId;
+		LogLine() << "[Party] invite " << invite.inviteId << " canceled (player " << playerId << " left)";
+		PlayerRef other = FindPlayer(otherId);
+		if (other != nullptr)
+			SendPartyResult(other, Protocol::PARTY_RESULT_CANCELED, playerId, "", invite.inviteId);	// 이름은 이미 팝업 / INVITE_SENT로 받음
+	}
+}
+
+// 파티에서 빼기. 남은 사람 2명 이상: (파티장이 나갔으면 이어받고) 남은 전원에게 S_PARTY_INFO
+//   1명만 남음: 해체 -> 그 사람에게 "파티 없음"
+//   확장: C_PARTY_LEAVE(탈퇴)는 이 함수 + 나간 사람에게 SendNoParty, 추방은 파티장 검사 + 같은 두 줄
+void Room::RemoveFromParty(const PlayerRef& player)
+{
+	Party* party = _partyManager.FindParty(player->partyId);
+	if (party == nullptr)
+		return;		// 파티 없음
+
+	const uint64 myId = player->GetObjectId();
+	const uint64 partyId = party->partyId;
+	_partyManager.RemoveMember(*party, myId);
+	player->partyId = 0;		// members와 같이 바꿈 (불변식)
+
+	if (party->members.size() >= 2)
+	{
+		LogLine() << "[Party] party " << partyId << " left by " << myId
+			<< " (leader " << party->leaderId << ", members " << party->members.size() << ")";
+		SendPartyInfo(*party);
+		return;
+	}
+
+	// 해체: 남은 사람 id를 먼저 꺼내 둠 (DisbandParty 뒤에는 party가 가리키던 자리가 사라짐)
+	const uint64 lastId = party->members.empty() ? 0 : party->members[0];
+	_partyManager.DisbandParty(partyId);
+	LogLine() << "[Party] party " << partyId << " disbanded";
+
+	PlayerRef last = FindPlayer(lastId);
+	if (last != nullptr)
+	{
+		last->partyId = 0;
+		SendNoParty(last);
+	}
+}
+
+// 파티 없음: party_id 0, 목록 비움 -> 클라는 이름표 색을 원래대로
+void Room::SendNoParty(const PlayerRef& to)
+{
+	Protocol::S_PARTY_INFO pkt;
+	pkt.set_party_id(0);
+	SendTo(to, ClientPacketHandler::MakeSendBuffer(pkt));
 }

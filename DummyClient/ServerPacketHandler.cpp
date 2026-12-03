@@ -32,6 +32,57 @@ static void SendSkill(PacketSessionRef& session, int32 skillId, uint64 targetId)
 	session->Send(ServerPacketHandler::MakeSendBuffer(pkt));
 }
 
+// 파티 초대 (Test/Scenarios/PartyInvite.ps1, PartyInviteReject.ps1)
+static constexpr uint64	PARTY_NOT_FOUND_ID = 999'999'999;		// 없는 object id (--party-reject-test)
+static constexpr int64	PARTY_INVITE_INTERVAL_US = 1'500'000;	// 서버 쿨타임 1초 + 여유 (정상 초대가 COOLDOWN에 걸리지 않게)
+
+static void SendPartyInvite(PacketSessionRef& session, uint64 targetId)
+{
+	Protocol::C_PARTY_INVITE pkt;
+	pkt.set_target_id(targetId);
+	session->Send(ServerPacketHandler::MakeSendBuffer(pkt));
+}
+
+// S_SPAWN에서 처음 본 다른 플레이어를 줄에 세움. --party-reject-test는 첫 사람으로 거절 묶음을 바로 보냄
+//   묶음 4개는 같은 세션에서 차례로 Room 줄에 들어가서 순서가 그대로 지켜짐:
+//   자기 자신(SELF) -> 없는 id(TARGET_NOT_FOUND) -> X(INVITE_SENT, 쿨타임 시작) -> 바로 X 또(COOLDOWN: 쿨타임 검사가 "상대 바쁨"보다 먼저)
+static void UpdatePartyTargets(PacketSessionRef& session, const Protocol::S_SPAWN& pkt)
+{
+	shared_ptr<ServerSession> me = static_pointer_cast<ServerSession>(session);
+	for (const Protocol::ObjectInfo& object : pkt.objects())
+	{
+		const uint64 id = object.object_id();
+		if (object.object_type() != Protocol::OBJECT_TYPE_PLAYER || id == me->myId)
+			continue;
+		if (me->partySeen.insert(id).second == false)
+			continue;	// 이미 본 사람 (insert가 새로 넣었는지를 pair의 second로 알려 줌)
+		me->partyInviteQueue.push_back(id);
+	}
+
+	if (GPartyRejectTest && me->partyRejectSent == false && me->partyInviteQueue.empty() == false)
+	{
+		me->partyRejectSent = true;
+		const uint64 target = me->partyInviteQueue.front();
+		SendPartyInvite(session, me->myId);
+		SendPartyInvite(session, PARTY_NOT_FOUND_ID);
+		SendPartyInvite(session, target);
+		SendPartyInvite(session, target);
+	}
+}
+
+// --party-invite: S_PING(1초)마다 불림. 마지막 초대에서 1.5초가 지났으면 줄 맨 앞 사람을 초대
+static void TryPartyInvite(PacketSessionRef& session)
+{
+	shared_ptr<ServerSession> me = static_pointer_cast<ServerSession>(session);
+	if (GPartyInviteInParty && me->partyId == 0)
+		return;		// 파티에 들어갈 때까지 줄만 유지
+	if (me->partyInviteQueue.empty() || NowUs() - me->partyInviteUs < PARTY_INVITE_INTERVAL_US)
+		return;
+	SendPartyInvite(session, me->partyInviteQueue.front());
+	me->partyInviteQueue.pop_front();
+	me->partyInviteUs = NowUs();
+}
+
 // 타겟이 아닌 다른 스폰의 몬스터 (스폰끼리 멀리 떨어져 있어서 기본 공격 사거리 밖). 없으면 0
 static uint64 FindFarMonster(const shared_ptr<ServerSession>& me)
 {
@@ -99,6 +150,8 @@ bool Handle_S_PING(PacketSessionRef& session, Protocol::S_PING& pkt)
 		Protocol::C_PICKUP pickupPkt;	// MakeSendBuffer가 non-const 참조를 받아서 임시 객체 대신 변수로
 		session->Send(ServerPacketHandler::MakeSendBuffer(pickupPkt));
 	}
+	if (GPartyInvite)
+		TryPartyInvite(session);
 	return true;
 }
 
@@ -554,6 +607,8 @@ bool Handle_S_SPAWN(PacketSessionRef& session, Protocol::S_SPAWN& pkt)
 
 	if (GChaseTest && me->chaseTargetId == 0)
 		StartChaseTest(session, pkt);
+	if (GPartyInvite || GPartyRejectTest)
+		UpdatePartyTargets(session, pkt);
 	return true;
 }
 
@@ -865,5 +920,50 @@ bool Handle_S_INVENTORY_SLOTS(PacketSessionRef& session, Protocol::S_INVENTORY_S
 	shared_ptr<ServerSession> me = static_pointer_cast<ServerSession>(session);
 	for (const Protocol::InventorySlot& slot : pkt.slots())
 		ApplySlot(me, slot);
+	return true;
+}
+
+// 파티 (Test/Scenarios/Party*.ps1)
+//   초대 팝업: --party-reply가 있으면 바로 답장 (없으면 답 안 함 -> 서버가 만료시킴)
+bool Handle_S_PARTY_INVITE(PacketSessionRef& session, Protocol::S_PARTY_INVITE& pkt)
+{
+	ostringstream line;
+	line << "S_PARTY_INVITE invite=" << pkt.invite_id() << " from=" << pkt.inviter_id()
+		<< " from_name=" << pkt.inviter_name() << " expire_ms=" << pkt.expire_ms();
+	Log(ClientIdOf(session), line.str());
+
+	if (GPartyReply != PartyReply::None)
+	{
+		Protocol::C_PARTY_INVITE_REPLY reply;
+		reply.set_invite_id(pkt.invite_id());
+		reply.set_accept(GPartyReply == PartyReply::Accept);
+		session->Send(ServerPacketHandler::MakeSendBuffer(reply));
+	}
+	return true;
+}
+
+// 결과: 이름으로 찍음 (result=PARTY_RESULT_SELF) -> 테스트 패턴에서 숫자 대신 이름으로 확인
+//   other_name은 비어 있을 수 있음 (거절 결과에는 서버가 이름을 안 실음)
+bool Handle_S_PARTY_RESULT(PacketSessionRef& session, Protocol::S_PARTY_RESULT& pkt)
+{
+	ostringstream line;
+	line << "S_PARTY_RESULT result=" << Protocol::PartyResult_Name(pkt.result())
+		<< " other=" << pkt.other_id() << " other_name=" << pkt.other_name() << " invite=" << pkt.invite_id();
+	Log(ClientIdOf(session), line.str());
+	return true;
+}
+
+// 파티 구성: 파티원 id를 들어온 순서대로 (ids=12,15). 내 파티 번호를 기억 (0이면 파티 없음)
+bool Handle_S_PARTY_INFO(PacketSessionRef& session, Protocol::S_PARTY_INFO& pkt)
+{
+	shared_ptr<ServerSession> me = static_pointer_cast<ServerSession>(session);
+	me->partyId = pkt.party_id();
+
+	ostringstream line;
+	line << "S_PARTY_INFO party=" << pkt.party_id() << " leader=" << pkt.leader_id()
+		<< " members=" << pkt.members_size() << " ids=";
+	for (int32 i = 0; i < pkt.members_size(); i++)
+		line << (i > 0 ? "," : "") << pkt.members(i).object_id();
+	Log(ClientIdOf(session), line.str());
 	return true;
 }

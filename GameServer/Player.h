@@ -321,6 +321,10 @@ public:
 	// --- 채팅 (Room의 JobQueue 안에서만 접근 -> 락 없음) ---
 	uint64	chatReadyTick = 0;	// 이 틱부터 다시 채팅 가능 (도배 방지). 0 = 바로 가능
 
+	// --- 파티 (Room의 JobQueue 안에서만 접근 -> 락 없음) ---
+	uint64	partyInviteReadyTick = 0;	// 이 틱부터 다시 초대 가능 (연타 방지). 0 = 바로 가능
+	uint64	partyId = 0;				// 0 = 파티 없음. 바꾸는 곳은 Room의 파티 함수만 (_partyManager의 members와 항상 같이 바꿈)
+
 private:
 	weak_ptr<GameSession>	_session;	// 세션이 Player를 shared_ptr로 들고 있으므로 이쪽은 weak (순환 참조 방지)
 	int64					_characterId = 0;	// player_character의 character_id (저장할 때 어느 줄인지)

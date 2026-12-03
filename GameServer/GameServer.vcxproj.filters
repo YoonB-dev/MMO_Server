@@ -45,6 +45,9 @@
     <ClCompile Include="Grid.cpp">
       <Filter>Game</Filter>
     </ClCompile>
+    <ClCompile Include="Party.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
     <ClCompile Include="GameSessionManager.cpp">
       <Filter>Session</Filter>
     </ClCompile>
@@ -102,6 +105,9 @@
       <Filter>Game</Filter>
     </ClInclude>
     <ClInclude Include="Drop.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="Party.h">
       <Filter>Game</Filter>
     </ClInclude>
     <ClInclude Include="GameSessionManager.h">
