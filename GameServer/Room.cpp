@@ -2001,6 +2001,24 @@ void Room::HandlePartyInviteReply(PlayerRef player, uint64 inviteId, bool accept
 	SendPartyInfo(*party);
 }
 
+// C_PARTY_LEAVE: 파티에서 나감 -> 남은 사람에게 S_PARTY_INFO(또는 해체), 나에게 "파티 없음"
+//   파티장이 보낸 초대도 취소: 남겨 두면 나간 뒤에 수락됐을 때 "그 파티"가 아니라 나를 파티장으로 새 파티가 생김
+//   파티가 없으면 "파티 없음"만 다시 보냄 (에러 코드 대신 화면을 맞춰 줌)
+//   파티가 없는 사람이 보낸 초대("같이 파티를 만들자")는 그대로 둠
+void Room::HandlePartyLeave(PlayerRef player)
+{
+	const uint64 myId = player->GetObjectId();
+	if (_players.count(myId) == 0)
+		return;		// 줄에 들어오기 전에 나감
+
+	if (player->partyId != 0)
+	{
+		CancelPartyInvitesOf(myId);
+		RemoveFromParty(player);
+	}
+	SendNoParty(player);
+}
+
 // 초대 만료: 번호가 같은 초대가 아직 있으면 지우고 양쪽에 EXPIRED
 //   이미 답했거나 새 초대로 바뀌었으면 TakeInvite가 false -> 아무것도 안 함
 //   그사이 나간 사람은 FindPlayer가 못 찾아서 그 사람에게는 안 보냄 (RevivePlayer와 같은 방식)
@@ -2075,7 +2093,7 @@ void Room::CancelPartyInvitesOf(uint64 playerId)
 
 // 파티에서 빼기. 남은 사람 2명 이상: (파티장이 나갔으면 이어받고) 남은 전원에게 S_PARTY_INFO
 //   1명만 남음: 해체 -> 그 사람에게 "파티 없음"
-//   확장: C_PARTY_LEAVE(탈퇴)는 이 함수 + 나간 사람에게 SendNoParty, 추방은 파티장 검사 + 같은 두 줄
+//   부르는 곳: 끊김(Leave), 탈퇴(HandlePartyLeave). 확장: 추방은 파티장 검사 + 이 함수 + 대상에게 SendNoParty
 void Room::RemoveFromParty(const PlayerRef& player)
 {
 	Party* party = _partyManager.FindParty(player->partyId);

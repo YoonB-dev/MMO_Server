@@ -120,6 +120,7 @@ public:
 	void	HandleMoveItem(PlayerRef player, int32 from, int32 to);									// C_MOVE_ITEM
 	void	HandlePartyInvite(PlayerRef player, uint64 targetId);									// C_PARTY_INVITE
 	void	HandlePartyInviteReply(PlayerRef player, uint64 inviteId, bool accept);					// C_PARTY_INVITE_REPLY
+	void	HandlePartyLeave(PlayerRef player);														// C_PARTY_LEAVE
 
 	// 몬스터 AI가 쓰는 조회/알림 (Room JobQueue 안, 틱 도중에만 호출)
 	PlayerRef	FindPlayer(uint64 objectId);

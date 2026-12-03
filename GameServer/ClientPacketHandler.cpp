@@ -142,3 +142,16 @@ bool Handle_C_PARTY_INVITE_REPLY(PacketSessionRef& session, Protocol::C_PARTY_IN
 	GRoom->DoAsync(&Room::HandlePartyInviteReply, player, pkt.invite_id(), pkt.accept());
 	return true;
 }
+
+bool Handle_C_PARTY_LEAVE(PacketSessionRef& session, Protocol::C_PARTY_LEAVE& pkt)
+{
+	(void)pkt;		// 실을 게 없음 (누가 나가는지는 세션으로 앎)
+	GameSessionRef gameSession = static_pointer_cast<GameSession>(session);
+	PlayerRef player = gameSession->GetPlayer();
+	if (player == nullptr)
+		return false;	// 아직 입장 안 한 세션
+
+	// 파티 목록, 초대 목록은 Room 안에서만 만짐
+	GRoom->DoAsync(&Room::HandlePartyLeave, player);
+	return true;
+}
