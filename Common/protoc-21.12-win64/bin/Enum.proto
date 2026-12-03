@@ -45,10 +45,11 @@ enum PartyResult
 	PARTY_RESULT_SELF = 3;				// 자기 자신
 	PARTY_RESULT_TARGET_IN_PARTY = 4;	// 상대가 이미 파티 중
 	PARTY_RESULT_TARGET_BUSY = 5;		// 상대가 다른 초대에 답하는 중
-	PARTY_RESULT_NOT_LEADER = 6;		// 파티장이 아니라서 초대 못 함
+	PARTY_RESULT_NOT_LEADER = 6;		// 파티장이 아니라서 초대 / 강퇴 못 함
 	PARTY_RESULT_PARTY_FULL = 7;		// 최대 인원
 	PARTY_RESULT_DECLINED = 8;			// (초대한 사람) 상대가 거절
 	PARTY_RESULT_EXPIRED = 9;			// (둘 다) 시간 초과
 	PARTY_RESULT_CANCELED = 10;			// (둘 다) 상대가 나가서 초대가 없어짐
 	PARTY_RESULT_COOLDOWN = 11;			// 초대 연타
+	PARTY_RESULT_KICKED = 12;			// (강퇴당한 사람) 파티장이 내보냄. other = 파티장
 }

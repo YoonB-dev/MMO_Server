@@ -62,6 +62,7 @@ powershell -ExecutionPolicy Bypass -File .\Test\Run-Test.ps1 -All
 | `PartyDisconnect` | 4명 파티에서 파티장 A가 끊김 -> 가장 먼저 들어온 B가 파티장(남은 3명에게 `S_PARTY_INFO members=3`). C 2명도 끊겨 B 혼자 남으면 해체 -> B에게 `S_PARTY_INFO party=0` (서버 `[Party] party N disbanded`) |
 | `PartyInviteCancel` | (서버 `--party-invite-expire-sec 5`) 초대한 A가 끊김 -> B에게 `CANCELED`. 다음 초대를 받은 B가 끊김 -> 보낸 C에게 `CANCELED`. 만료 시간이 지나도 `EXPIRED` 없음 (옛 타이머는 번호표로 무시) |
 | `PartyLeave` | 파티장 A가 3명이 되자마자 탈퇴(`C_PARTY_LEAVE`) -> A에게 `S_PARTY_INFO party=0`, B가 파티장(남은 2명에게 `members=2`), A가 보내 둔 초대를 받은 D에게 `CANCELED` |
+| `PartyKick` | 3명(A 파티장, B, C)이 되는 순간 셋 다 강퇴 요청 묶음(자기 자신, 없는 id, 마지막 파티원 C) -> A는 `SELF`, `TARGET_NOT_FOUND`, C 강퇴 성공(C에게 `KICKED` + `party=0`, A와 B는 `members=2`). B는 `NOT_LEADER` x3 |
 | `AuthFlow` | 아웃게임 서버: 가입(201 / 중복 409 / 형식 400) -> 로그인 실패 401(틀린 비밀번호와 없는 아이디가 같은 응답) -> 로그인(JWT claims iss/aud/sub, 15분) -> refresh 회전 -> 옛 refresh 재사용 시 401 + 계정 토큰 전부 폐기 -> logout 뒤 refresh 401 |
 
 ## 시나리오 추가
@@ -128,6 +129,7 @@ DummyClient.exe [--count N] [--ip 127.0.0.1] [--port 7777] [--account-prefix dum
 | `--party-invite-in-party` | 끔 | `--party-invite`와 같지만 내가 파티에 들어간 뒤(S_PARTY_INFO party > 0)에만 보냄 (파티원 초대 = `NOT_LEADER` 확인용) |
 | `--party-reply accept\|decline` | 답 안 함 | 초대 팝업(S_PARTY_INVITE)을 받으면 바로 수락 / 거절 (`C_PARTY_INVITE_REPLY`). 없으면 답하지 않아서 서버가 만료시킴 |
 | `--party-leave-at N` | 끔 | S_PARTY_INFO의 파티가 N명 이상이 되면 한 번 탈퇴 (`C_PARTY_LEAVE sent`) |
+| `--party-kick-at N` | 끔 | S_PARTY_INFO의 파티가 N명 이상이 되면 한 번 강퇴 요청 묶음: 자기 자신 -> 없는 id -> 목록의 마지막 파티원 (`C_PARTY_KICK sent x3`) |
 | `--party-reject-test` | 끔 | 처음 본 다른 플레이어 X로 파티 초대 묶음: 자기 자신 -> 없는 id -> X -> 바로 X 또 (`SELF`, `TARGET_NOT_FOUND`, `INVITE_SENT`, `COOLDOWN`) |
 
 로그 형식은 `[Client <번호>] <내용>`이고, 한 줄씩 통째로 출력돼서 여러 세션이 동시에 찍어도 섞이지 않는다.
