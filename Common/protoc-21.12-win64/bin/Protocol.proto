@@ -256,3 +256,10 @@ message S_PARTY_INFO
 	uint64 leader_id = 2;
 	repeated PartyMember members = 3;	// 들어온 순서, 나 포함
 }
+
+// 클라 -> 서버: 파티 탈퇴 (파티 창 "탈퇴")
+//   결과는 S_PARTY_INFO로: 나에게 party_id 0, 남은 파티원에게 새 목록 (파티장이 나가면 다음 사람이 이어받음, 1명 남으면 해산)
+//   파티가 없을 때 보내도 나에게 party_id 0 (클라 화면이 늦었을 때 맞춰 줌)
+message C_PARTY_LEAVE
+{
+}

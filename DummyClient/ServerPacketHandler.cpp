@@ -965,5 +965,14 @@ bool Handle_S_PARTY_INFO(PacketSessionRef& session, Protocol::S_PARTY_INFO& pkt)
 	for (int32 i = 0; i < pkt.members_size(); i++)
 		line << (i > 0 ? "," : "") << pkt.members(i).object_id();
 	Log(ClientIdOf(session), line.str());
+
+	// --party-leave-at N: 파티가 N명 이상이 되면 한 번 탈퇴 (파티장 탈퇴 -> 승계, 보낸 초대 취소 확인용)
+	if (GPartyLeaveAt > 0 && me->partyLeaveSent == false && pkt.party_id() != 0 && pkt.members_size() >= GPartyLeaveAt)
+	{
+		me->partyLeaveSent = true;
+		Protocol::C_PARTY_LEAVE leavePkt;	// 빈 메시지. MakeSendBuffer가 T&로 받아서 임시 객체 C_PARTY_LEAVE()는 못 넘김 -> 지역 변수
+		session->Send(ServerPacketHandler::MakeSendBuffer(leavePkt));
+		Log(ClientIdOf(session), "C_PARTY_LEAVE sent");
+	}
 	return true;
 }
