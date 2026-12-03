@@ -10,6 +10,9 @@ Start-GameServer
 
 Start-DummyClients -Name A -Count 1 -Arguments '--attack-test --pickup-test'
 Wait-LogCount -Name server -Pattern 'picked up drop' -Expected 3 -TimeoutSec 30
+# 서버가 주운 뒤 S_CHANGE_ITEM이 A에게 도착해 로그에 찍히기까지 시간이 걸림 -> 먼저 기다리고, 그다음 정확히 1줄인지 확인
+Wait-LogCount -Name A -Pattern 'S_CHANGE_ITEM item=1001 gained=60 slots=\d+:1001x50,\d+:1001x10$' -Expected 1
+Wait-LogCount -Name A -Pattern 'S_CHANGE_ITEM item=2001 gained=2 slots=\d+:2001x1,\d+:2001x1$' -Expected 1
 Assert-LogCount -Name A -Pattern 'S_CHANGE_ITEM item=1001 gained=60 slots=\d+:1001x50,\d+:1001x10$' -Expected 1
 Assert-LogCount -Name A -Pattern 'S_CHANGE_ITEM item=2001 gained=2 slots=\d+:2001x1,\d+:2001x1$' -Expected 1
 
