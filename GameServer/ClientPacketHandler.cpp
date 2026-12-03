@@ -117,3 +117,28 @@ bool Handle_C_MOVE_ITEM(PacketSessionRef& session, Protocol::C_MOVE_ITEM& pkt)
 	GRoom->DoAsync(&Room::HandleMoveItem, player, pkt.from_slot(), pkt.to_slot());
 	return true;
 }
+
+// 파티 초대 / 답장: 검사와 처리는 Room 줄에서 (파티 상태와 시야 목록은 Room 안에서만 만짐)
+bool Handle_C_PARTY_INVITE(PacketSessionRef& session, Protocol::C_PARTY_INVITE& pkt)
+{
+	GameSessionRef gameSession = static_pointer_cast<GameSession>(session);
+	PlayerRef player = gameSession->GetPlayer();
+	if (player == nullptr)
+		return false;	// 아직 입장 안 한 세션
+
+	// 검사와 초대 저장은 Room 줄에서 (상대가 보이는지, 받은 초대 목록은 Room 안에서만 만짐)
+	GRoom->DoAsync(&Room::HandlePartyInvite, player, pkt.target_id());
+	return true;
+}
+
+bool Handle_C_PARTY_INVITE_REPLY(PacketSessionRef& session, Protocol::C_PARTY_INVITE_REPLY& pkt)
+{
+	GameSessionRef gameSession = static_pointer_cast<GameSession>(session);
+	PlayerRef player = gameSession->GetPlayer();
+	if (player == nullptr)
+		return false;	// 아직 입장 안 한 세션
+
+	// 번호표 확인과 결성은 Room 줄에서 (초대 목록, 파티, 상대 상태는 Room 안에서만 만짐)
+	GRoom->DoAsync(&Room::HandlePartyInviteReply, player, pkt.invite_id(), pkt.accept());
+	return true;
+}

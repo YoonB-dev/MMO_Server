@@ -212,3 +212,47 @@ message S_INVENTORY_SLOTS
 {
 	repeated InventorySlot slots = 1;
 }
+
+// ==================== 파티 ====================
+// 클라 -> 서버: 파티 초대 (다른 플레이어 우클릭 -> "초대하기")
+//   서버 검사: 자기 자신, 내 시야에 없음, 파티장 아님, 가득 참, 상대가 파티 중 / 다른 초대를 받는 중, 1초 쿨타임
+//   결과는 항상 S_PARTY_RESULT로 (통과하면 INVITE_SENT)
+message C_PARTY_INVITE
+{
+	uint64 target_id = 1;	// 초대할 플레이어 object id
+}
+
+// 서버 -> 클라(초대받은 사람만): 초대 팝업
+message S_PARTY_INVITE
+{
+	uint64 invite_id = 1;		// 번호표. 답장(C_PARTY_INVITE_REPLY)에 그대로 돌려보냄
+	uint64 inviter_id = 2;
+	string inviter_name = 3;	// 초대한 사람 닉네임 (UTF-8). 그 사람이 시야 밖으로 나가도 팝업에 이름이 보이게
+	int32 expire_ms = 4;		// 이 시간 안에 답하지 않으면 만료 (팝업 카운트다운)
+}
+
+// 클라 -> 서버: 초대 답장 (팝업의 수락 / 거절)
+message C_PARTY_INVITE_REPLY
+{
+	uint64 invite_id = 1;	// S_PARTY_INVITE의 번호표. 이미 만료 / 취소된 번호면 S_PARTY_RESULT EXPIRED
+	bool accept = 2;
+}
+
+// 서버 -> 클라(결과를 알아야 하는 사람): 파티 요청 결과 / 알림 -> 토스트, 팝업 닫기
+message S_PARTY_RESULT
+{
+	PartyResult result = 1;
+	uint64 other_id = 2;	// 상대 (초대한 / 초대받은 사람). 없으면 0
+	string other_name = 3;	// 상대 닉네임 (문구 "OO님이 거절했습니다"용). 모르면 빈 문자열
+	uint64 invite_id = 4;	// 어느 초대의 결과인지 (EXPIRED / CANCELED면 이 번호의 팝업을 닫음). 없으면 0
+}
+
+// 서버 -> 클라(파티원 전원): 파티 구성이 바뀜 (결성, 가입, 나감, 파티장 변경)
+//   목록 전체를 보냄 -> 클라는 그대로 덮어쓰고 이름표 색을 다시 칠함
+//   party_id 0 = 파티 없음 (해산, 내가 나감) -> 이름표 색 원래대로
+message S_PARTY_INFO
+{
+	uint64 party_id = 1;
+	uint64 leader_id = 2;
+	repeated PartyMember members = 3;	// 들어온 순서, 나 포함
+}

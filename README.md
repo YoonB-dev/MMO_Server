@@ -12,6 +12,7 @@ IOCP 서버 코어(ServerCore) 위에 MMO 컨텐츠를 올리는 서버 프로�
 | `Common/protoc-21.12-win64/bin/` | `.proto` 원본, `protoc.exe`, 패킷 생성기(`GenPackets.exe`, `Templates/`) |
 | `Tools/PacketGenerator/` | 패킷 생성기 소스 (템플릿 수정 후 `MakeExe.bat`으로 exe 재생성) |
 | `Libraries/` | Protobuf 헤더(`Include/`)와 라이브러리(`Libs/Protobuf/`), ServerCore 빌드 결과(`Libs/ServerCore/`) |
+| `Docs/` | 기능 문서(`Party/`), 부하 테스트 기록(`LoadTest/`) |
 
 ## 처음 설정
 

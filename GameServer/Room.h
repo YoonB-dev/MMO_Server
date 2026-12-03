@@ -2,6 +2,7 @@
 #include "JobQueue.h"
 #include "Grid.h"
 #include "Enum.pb.h"	// Protocol::ChatChannel (enum은 class처럼 이름만 미리 선언해 둘 수 없어서 헤더를 포함)
+#include "Party.h"		// PartyManager를 멤버로 (값으로) 들고 있어서 크기를 알아야 함 -> 이름만 선언으로는 안 됨
 #include <random>		// _rng (드랍 확률)
 
 // 매개변수로만 쓰는 타입은 선언만 (무거운 헤더를 include하지 않으려고, 정의는 Room.cpp에서 include)
@@ -65,6 +66,9 @@ class Room : public JobQueue
 	// 채팅 제한
 	static constexpr int32	CHAT_MAX_CHARS = 100;		// 글자 수 (바이트 아님. 한글도 1글자)
 	static constexpr uint64	CHAT_COOLDOWN_TICKS = 10;	// 0.5초에 한 번
+	// 파티
+	static constexpr uint64	PARTY_INVITE_COOLDOWN_TICKS = 20;			// 1초에 한 번 초대
+	static constexpr uint64	DEFAULT_PARTY_INVITE_EXPIRE_MS = 30'000;	// 답 없으면 30초 뒤 만료
 
 	// 시야 후보 다른 플레이어 하나 (SelectVisiblePlayers). 포인터는 함수 안에서만 씀 (객체는 _players가 들고 있음)
 	struct ViewCandidate
@@ -105,6 +109,7 @@ public:
 	void	SetDropLifetime(uint64 seconds);			// 바닥 드랍 수명 (Start 전에 main에서 한 번, 기본 60초)
 	void	SetMaxDrops(int32 count);					// 바닥 드랍 상한 (Start 전에 main에서 한 번, 0 이하면 기본 500 그대로)
 	void	SetMaxVisiblePlayers(int32 count);			// 보이는 다른 플레이어 상한 (Start 전에 main에서 한 번, 0 이하면 기본 50 그대로)
+	void	SetPartyInviteExpire(uint64 seconds);		// 파티 초대 만료 (Start 전에 main에서 한 번, 0이면 기본 30초 그대로)
 	void	Start();				// 첫 틱 예약 (main에서 한 번)
 	void	Enter(PlayerRef player);	// DB 줄이 부르는 입구: 다음 틱까지 여유가 있으면 바로, 아니면 입장 대기 목록에
 	void	Leave(PlayerRef player);	// 방에서 빼기 + 저장 요청 (저장할 값을 꺼내야 해서 id가 아니라 Player)
@@ -113,6 +118,8 @@ public:
 	void	HandleChat(PlayerRef player, Protocol::ChatChannel channel, string message);	// C_CHAT
 	void	HandlePickup(PlayerRef player);															// C_PICKUP
 	void	HandleMoveItem(PlayerRef player, int32 from, int32 to);									// C_MOVE_ITEM
+	void	HandlePartyInvite(PlayerRef player, uint64 targetId);									// C_PARTY_INVITE
+	void	HandlePartyInviteReply(PlayerRef player, uint64 inviteId, bool accept);					// C_PARTY_INVITE_REPLY
 
 	// 몬스터 AI가 쓰는 조회/알림 (Room JobQueue 안, 틱 도중에만 호출)
 	PlayerRef	FindPlayer(uint64 objectId);
@@ -203,6 +210,12 @@ private:
 	void	SendMoves(const PlayerRef& player, Protocol::S_MOVE& all);				// 큰 S_MOVE를 나눠서 한 명에게
 	void	SendSpawns(const PlayerRef& player, const Protocol::S_SPAWN& all);	// 큰 S_SPAWN을 나눠서 한 명에게
 	void	SendTo(PlayerRef player, SendBufferRef sendBuffer);	// 큐에 넣기만 (PushSend) + 이번 틱 보낼 목록에 기록
+	void	ExpirePartyInvite(uint64 inviteeId, uint64 inviteId);	// 파티 초대 만료 (HandlePartyInvite의 DoTimer)
+	void	SendPartyResult(const PlayerRef& to, Protocol::PartyResult result, uint64 otherId, const string& otherName, uint64 inviteId);	// S_PARTY_RESULT 한 명에게
+	void	SendPartyInfo(const Party& party);						// S_PARTY_INFO: 목록 전체를 파티원 전원에게
+	void	CancelPartyInvitesOf(uint64 playerId);		// 나갈 때: 이 사람이 받은 / 보낸 초대 취소 -> 상대에게 CANCELED
+	void	RemoveFromParty(const PlayerRef& player);	// 파티에서 빼기 (지금은 끊길 때만. 확장: 탈퇴, 추방)
+	void	SendNoParty(const PlayerRef& to);			// S_PARTY_INFO{party_id 0}: "파티 없음"
 	void	FlushSends(FlushStats& out);						// 틱 맨 끝: 목록을 송신 줄로 넘김 (WSASend는 SendQueue에서) + 넘긴 수를 out에
 
 private:
@@ -215,6 +228,8 @@ private:
 	xvector<GameSessionRef>	_pendingFlush;		// 이번 틱에 PushSend한 세션 (틱 끝 FlushSends가 비움)
 	xvector<ViewCandidate>	_viewCandidates;	// SelectVisiblePlayers가 매번 다시 채우는 작업용 목록 (멤버로 둬서 플레이어마다, 틱마다 메모리를 새로 잡지 않음)
 	std::mt19937	_rng{ std::random_device{}() };		// 드랍 확률, 골드 양, 흩뿌릴 자리 (Room 줄에서만 써서 하나로 충분)
+	PartyManager	_partyManager;		// 파티 초대 목록, 파티 목록. Room 줄 안에서만 -> 락 없음
+	uint64			_partyInviteExpireMs = DEFAULT_PARTY_INVITE_EXPIRE_MS;	// --party-invite-expire-sec (테스트에서 짧게)
 
 	uint64	_tick = 0;				// 서버 틱 번호 (S_MOVE의 server_tick)
 	uint64	_nextTickTime = 0;		// 다음 틱 목표 시각 (GetTickCount64 기준, ms)

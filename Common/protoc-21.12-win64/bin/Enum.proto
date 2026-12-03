@@ -35,3 +35,20 @@ enum ChatChannel
 	CHAT_CHANNEL_NEARBY = 0;	// 주변: 나를 볼 수 있는 사람 (시야 35m, 나 포함)
 	CHAT_CHANNEL_ROOM = 1;		// 방 전체
 }
+
+// 파티 요청 결과 / 알림 (S_PARTY_RESULT.result)
+enum PartyResult
+{
+	PARTY_RESULT_NONE = 0;
+	PARTY_RESULT_INVITE_SENT = 1;		// (초대한 사람) 초대를 보냈음
+	PARTY_RESULT_TARGET_NOT_FOUND = 2;	// 없는 사람 / 내 시야에 없는 사람 (끊긴 사람과 같은 응답)
+	PARTY_RESULT_SELF = 3;				// 자기 자신
+	PARTY_RESULT_TARGET_IN_PARTY = 4;	// 상대가 이미 파티 중
+	PARTY_RESULT_TARGET_BUSY = 5;		// 상대가 다른 초대에 답하는 중
+	PARTY_RESULT_NOT_LEADER = 6;		// 파티장이 아니라서 초대 못 함
+	PARTY_RESULT_PARTY_FULL = 7;		// 최대 인원
+	PARTY_RESULT_DECLINED = 8;			// (초대한 사람) 상대가 거절
+	PARTY_RESULT_EXPIRED = 9;			// (둘 다) 시간 초과
+	PARTY_RESULT_CANCELED = 10;			// (둘 다) 상대가 나가서 초대가 없어짐
+	PARTY_RESULT_COOLDOWN = 11;			// 초대 연타
+}

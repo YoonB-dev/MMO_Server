@@ -6,7 +6,7 @@
 #include "AuthClient.h"
 
 // 접속 확인용 더미 클라이언트: N명이 아웃게임 서버에 로그인 -> 게임 서버에 접속해서 토큰으로 입장하고, 1초마다 C_PING -> S_PING 왕복 시간 출력
-//   DummyClient.exe [--count N] [--ip 127.0.0.1] [--port 7777] [--account-prefix dummy] [--auth-host localhost] [--auth-port 7100] [--token T] [--character-id N] [--no-ping] [--input-test] [--move-test] [--monster-log] [--chase-test] [--turn-test] [--flee-test] [--attack-test] [--ranged-test] [--dodge-test] [--death-test] [--chat-test] [--chat-reply] [--pickup-test] [--move-item-test] [--bot] [--bot-attack] [--area M]
+//   DummyClient.exe [--count N] [--ip 127.0.0.1] [--port 7777] [--account-prefix dummy] [--auth-host localhost] [--auth-port 7100] [--token T] [--character-id N] [--no-ping] [--input-test] [--move-test] [--monster-log] [--chase-test] [--turn-test] [--flee-test] [--attack-test] [--ranged-test] [--dodge-test] [--death-test] [--chat-test] [--chat-reply] [--pickup-test] [--move-item-test] [--party-invite] [--party-reject-test] [--party-invite-in-party] [--party-reply accept|decline] [--bot] [--bot-attack] [--area M]
 //   부하 테스트(Test/Load/Run-Load.ps1)는 --bot --area 100 --no-ping (보스전은 -Boss -> --bot-attack 추가)
 //   인자 없이 실행하면 3명, 127.0.0.1:7777, ping 사용 (Test/Run-Test.ps1에서 옵션을 넘겨서 사용)
 static const int32 IOCP_THREAD_COUNT = 2;
@@ -37,6 +37,10 @@ struct ClientOptions
 	bool	chatReply = false;	// 다른 사람의 주변 채팅을 처음 받으면 방 전체로 답장
 	bool	pickupTest = false;	// S_PING(1초)마다 줍기 키 (C_PICKUP)
 	bool	moveItemTest = false;	// 인벤토리에 젤리 50/10, 검 2개가 생기면 칸 옮기기 묶음 (C_MOVE_ITEM)
+	bool	partyInvite = false;	// S_SPAWN으로 본 다른 플레이어를 S_PING마다 한 명씩 파티 초대 (1.5초 간격)
+	bool	partyRejectTest = false;	// 처음 본 다른 플레이어로 거절될 파티 초대 묶음 (자기 자신, 없는 id, 쿨타임)
+	bool	partyInviteInParty = false;	// partyInvite와 같지만 내가 파티에 들어간 뒤에만 보냄
+	PartyReply	partyReply = PartyReply::None;	// 초대 팝업을 받으면 바로 수락 / 거절 (없으면 답 안 함)
 	bool	bot = false;		// 부하 테스트: 무작위 지점을 계속 돌아다님 + 패킷마다 찍는 로그 끔
 	bool	botAttack = false;	// 보스전 부하 테스트: 봇이 보스에게 가서 멈추고 계속 기본 공격 (--bot도 같이 켜짐)
 	float	area = 100.f;		// 봇이 돌아다니는 범위 ±area (m)
@@ -107,6 +111,22 @@ ClientOptions ParseOptions(int argc, char* argv[])
 			options.pickupTest = true;
 		else if (arg == "--move-item-test")
 			options.moveItemTest = true;
+		else if (arg == "--party-invite")
+			options.partyInvite = true;
+		else if (arg == "--party-reject-test")
+			options.partyRejectTest = true;
+		else if (arg == "--party-invite-in-party")
+			options.partyInviteInParty = true;
+		else if (arg == "--party-reply" && hasValue)
+		{
+			const string value = argv[++i];
+			if (value == "accept")
+				options.partyReply = PartyReply::Accept;
+			else if (value == "decline")
+				options.partyReply = PartyReply::Decline;
+			else
+				Log("[Client] Unknown --party-reply: " + value + " (accept | decline)");
+		}
 		else if (arg == "--bot")
 			options.bot = true;
 		else if (arg == "--bot-attack")
@@ -141,6 +161,10 @@ int main(int argc, char* argv[])
 	GChatReply = options.chatReply;
 	GPickupTest = options.pickupTest;
 	GMoveItemTest = options.moveItemTest;
+	GPartyInvite = options.partyInvite || options.partyInviteInParty;	// in-party도 초대 줄은 같은 것을 씀
+	GPartyRejectTest = options.partyRejectTest;
+	GPartyInviteInParty = options.partyInviteInParty;
+	GPartyReply = options.partyReply;
 	GBot = options.bot || options.botAttack;	// 보스 공격 봇도 봇 (로그 끔, 보스를 못 봤을 때는 돌아다님)
 	GBotArea = options.area;
 	GBotAttack = options.botAttack;
