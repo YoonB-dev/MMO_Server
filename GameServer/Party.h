@@ -45,6 +45,8 @@ public:
 	void	AddMember(Party& party, uint64 playerId);
 	// 파티에서 뺌. 파티장이 빠지면 남은 사람 중 가장 먼저 들어온 사람(members[0])이 파티장
 	void	RemoveMember(Party& party, uint64 playerId);
+	// 파티장 바꾸기 (위임). playerId는 이 파티의 파티원이어야 함 (Room이 확인)
+	void	SetLeader(Party& party, uint64 playerId);
 	// 파티를 지움. 이 뒤로는 그 파티의 Party& / Party*를 쓰면 안 됨 (가리키던 자리가 사라짐)
 	void	DisbandParty(uint64 partyId);
 	bool	IsFull(const Party& party) const { return static_cast<int32>(party.members.size()) >= MAX_MEMBERS; }

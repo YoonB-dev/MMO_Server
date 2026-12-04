@@ -76,6 +76,12 @@ void PartyManager::RemoveMember(Party& party, uint64 playerId)
 		party.leaderId = party.members[0];
 }
 
+// 파티장이 바뀌는 길: 위임은 여기, 나감은 RemoveMember 안 (members[0])
+void PartyManager::SetLeader(Party& party, uint64 playerId)
+{
+	party.leaderId = playerId;
+}
+
 void PartyManager::DisbandParty(uint64 partyId)
 {
 	_parties.erase(partyId);

@@ -271,3 +271,11 @@ message C_PARTY_KICK
 {
 	uint64 target_id = 1;	// 내보낼 파티원 object id
 }
+
+// 클라 -> 서버: 파티장 넘기기 (파티 창에서 파티원 선택 -> "파티장 위임", 파티장만)
+//   성공: 파티원 전원에게 S_PARTY_INFO (leader_id가 바뀜. 클라는 이전 값과 비교해 "OO님이 파티장이 되었습니다")
+//   거절: 나에게 S_PARTY_RESULT (NOT_LEADER, SELF, TARGET_NOT_FOUND = 내 파티에 없음). 내가 파티가 없으면 S_PARTY_INFO party_id 0
+message C_PARTY_SET_LEADER
+{
+	uint64 target_id = 1;	// 새 파티장이 될 파티원 object id
+}

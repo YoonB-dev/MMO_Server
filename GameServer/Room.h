@@ -122,6 +122,7 @@ public:
 	void	HandlePartyInviteReply(PlayerRef player, uint64 inviteId, bool accept);					// C_PARTY_INVITE_REPLY
 	void	HandlePartyLeave(PlayerRef player);														// C_PARTY_LEAVE
 	void	HandlePartyKick(PlayerRef player, uint64 targetId);										// C_PARTY_KICK
+	void	HandlePartySetLeader(PlayerRef player, uint64 targetId);								// C_PARTY_SET_LEADER
 
 	// 몬스터 AI가 쓰는 조회/알림 (Room JobQueue 안, 틱 도중에만 호출)
 	PlayerRef	FindPlayer(uint64 objectId);
@@ -216,8 +217,10 @@ private:
 	void	SendPartyResult(const PlayerRef& to, Protocol::PartyResult result, uint64 otherId, const string& otherName, uint64 inviteId);	// S_PARTY_RESULT 한 명에게
 	void	SendPartyInfo(const Party& party);						// S_PARTY_INFO: 목록 전체를 파티원 전원에게
 	void	CancelPartyInvitesOf(uint64 playerId);		// 나갈 때: 이 사람이 받은 / 보낸 초대 취소 -> 상대에게 CANCELED
-	void	RemoveFromParty(const PlayerRef& player);	// 파티에서 빼기 (지금은 끊길 때만. 확장: 탈퇴, 추방)
+	void	RemoveFromParty(const PlayerRef& player);	// 파티에서 빼기 (끊김, 탈퇴, 강퇴)
 	void	SendNoParty(const PlayerRef& to);			// S_PARTY_INFO{party_id 0}: "파티 없음"
+	// 파티장이 파티원에게 하는 일(강퇴, 위임)의 공통 검사. 거절이면 응답까지 보내고 false
+	bool	CheckLeaderOnMember(const PlayerRef& player, uint64 targetId, const char* action, Party*& outParty, PlayerRef& outTarget);
 	void	FlushSends(FlushStats& out);						// 틱 맨 끝: 목록을 송신 줄로 넘김 (WSASend는 SendQueue에서) + 넘긴 수를 out에
 
 private:
