@@ -22,6 +22,7 @@ bool GPartyInviteInParty = false;
 PartyReply GPartyReply = PartyReply::None;
 int32 GPartyLeaveAt = 0;
 int32 GPartyKickAt = 0;
+int32 GPartyLeadAt = 0;
 bool GBot = false;
 float GBotArea = 100.f;
 bool GBotAttack = false;

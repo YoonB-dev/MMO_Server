@@ -11,6 +11,7 @@
 | `S_PARTY_INVITE` | S->C | `invite_id`, `inviter_id`, `inviter_name`, `expire_ms` | 초대받은 사람에게 (팝업) |
 | `C_PARTY_INVITE_REPLY` | C->S | `invite_id`, `accept` | 팝업의 수락 / 거절 |
 | `C_PARTY_KICK` | C->S | `target_id` | 파티 창에서 파티원 선택 -> "강퇴" (파티장만) |
+| `C_PARTY_SET_LEADER` | C->S | `target_id` | 파티 창에서 파티원 선택 -> "파티장 위임" (파티장만). 응답은 `S_PARTY_INFO` (`leader_id`가 바뀜) |
 | `S_PARTY_RESULT` | S->C | `result`, `other_id`, `other_name`, `invite_id` | 결과와 알림 전부 (아래 표) |
 | `C_PARTY_LEAVE` | C->S | 없음 | 파티 창 "탈퇴". 응답은 `S_PARTY_INFO` (나에게 `party_id` 0) |
 | `S_PARTY_INFO` | S->C | `party_id`, `leader_id`, `members[]`(`object_id`, `name`, `level`) | 파티가 바뀔 때마다 파티원 전원에게 목록 전체. `party_id` 0 = 파티 없음 |
@@ -23,10 +24,10 @@
 | 값 | 받는 사람 | 언제 |
 |---|---|---|
 | `INVITE_SENT` | 초대한 사람 | 초대가 들어감 (`other_name` = 받은 사람 이름) |
-| `SELF` | 초대한 사람 / 강퇴한 사람 | 자기 자신을 초대 / 강퇴 |
-| `TARGET_NOT_FOUND` | 초대한 사람 / 강퇴한 사람 | 초대: 없는 id, 내 시야 밖, 끊긴 사람 (셋 다 같은 응답). 강퇴: 대상이 내 파티에 없음 |
+| `SELF` | 요청한 사람 | 자기 자신을 초대 / 강퇴 / 위임 |
+| `TARGET_NOT_FOUND` | 요청한 사람 | 초대: 없는 id, 내 시야 밖, 끊긴 사람 (셋 다 같은 응답). 강퇴 / 위임: 대상이 내 파티에 없음 |
 | `COOLDOWN` | 초대한 사람 | 초대가 들어간 뒤 1초 안에 또 초대 |
-| `NOT_LEADER` | 초대한 사람 / 강퇴한 사람 | 파티원(파티장 아님)이 초대 / 강퇴. 초대는 수락 때 다시 검사 |
+| `NOT_LEADER` | 요청한 사람 | 파티원(파티장 아님)이 초대 / 강퇴 / 위임. 초대는 수락 때 다시 검사 |
 | `PARTY_FULL` | 초대한 사람 (수락 때는 양쪽) | 4명 가득. 수락 때 다시 검사 |
 | `TARGET_IN_PARTY` | 초대한 사람 | 상대가 이미 파티 중. 수락 때 다시 검사 |
 | `TARGET_BUSY` | 초대한 사람 | 상대가 다른 초대를 받는 중 (받은 초대는 한 사람에 하나) |
@@ -50,7 +51,9 @@
 | `HandlePartyInvite` | 검사 -> 초대 저장 + 만료 `DoTimer` -> 받은 사람에게 `S_PARTY_INVITE`, 보낸 사람에게 `INVITE_SENT` |
 | `HandlePartyInviteReply` | 번호표로 초대를 꺼냄 -> 거절이면 `DECLINED` / 수락이면 다시 검사 -> 파티를 만들거나 추가 -> `S_PARTY_INFO` |
 | `HandlePartyLeave` | 파티 중이면 내가 보낸 초대 취소 + `RemoveFromParty` -> 나에게 `S_PARTY_INFO{party_id 0}` (파티가 없어도 보냄: 클라 화면을 맞춰 줌) |
-| `HandlePartyKick` | 검사(내가 파티 없음 -> `party_id` 0 다시 보냄, 파티장 아님, 자기 자신, 대상이 내 파티에 없음) -> `RemoveFromParty(대상)` -> 대상에게 `KICKED` + `S_PARTY_INFO{party_id 0}` |
+| `CheckLeaderOnMember` | 파티장이 파티원에게 하는 일(강퇴, 위임)의 공통 검사: 내가 파티 없음(`party_id` 0 다시 보냄) -> 파티장 아님 -> 자기 자신 -> 대상이 내 파티에 없음. 거절이면 응답까지 보냄 |
+| `HandlePartyKick` | `CheckLeaderOnMember` -> `RemoveFromParty(대상)` -> 대상에게 `KICKED` + `S_PARTY_INFO{party_id 0}` |
+| `HandlePartySetLeader` | `CheckLeaderOnMember` -> `leaderId` 변경 -> 파티원 전원에게 `S_PARTY_INFO`. 예전 파티장이 보내 둔 초대는 수락 때 재검사(`NOT_LEADER`)에 걸림 |
 | `ExpirePartyInvite` | 같은 번호의 초대가 아직 있으면 양쪽에 `EXPIRED` |
 | `CancelPartyInvitesOf` | `Leave`, `HandlePartyLeave`에서: 받은 / 보낸 초대를 지우고 상대에게 `CANCELED` |
 | `RemoveFromParty` | `Leave`, `HandlePartyLeave`, `HandlePartyKick`에서: 파티에서 뺌 -> 2명 이상 남으면 `S_PARTY_INFO`, 1명이면 해체 + `S_PARTY_INFO{party_id 0}` |
@@ -65,6 +68,7 @@
   - `S_PARTY_RESULT`가 `EXPIRED` / `CANCELED`이고 `invite_id`가 같으면 닫는다.
 - **탈퇴:** 파티 창 "탈퇴" 버튼 -> `C_PARTY_LEAVE`. 응답 `S_PARTY_INFO{party_id 0}`으로 파티 창을 닫고 이름표 색을 원래대로.
 - **강퇴:** 파티장에게만 파티 창의 다른 파티원 옆에 "강퇴" 버튼 -> `C_PARTY_KICK{target_id}`. `KICKED`를 받으면 "{other_name}님이 파티에서 내보냈습니다" 토스트 + 파티 창 닫기 (`S_PARTY_INFO{0}`이 이어서 옴).
+- **파티장 위임:** 파티장에게만 다른 파티원 옆에 "파티장 위임" 버튼 -> `C_PARTY_SET_LEADER{target_id}`. `S_PARTY_INFO`의 `leader_id`가 이전과 다르면 "{이름}님이 파티장이 되었습니다" 알림 + 파티장 표시 이동.
 - **결과 알림:** `S_PARTY_RESULT`의 `result`마다 토스트 문구.
 - **이름표 색:** `S_PARTY_INFO`를 받으면 파티원 id 집합을 통째로 바꾸고, 예전 집합과 새 집합에 든 캐릭터의 이름표를 다시 칠한다.
   - `S_SPAWN`으로 새로 보이는 플레이어도 집합을 보고 칠한다.
@@ -81,8 +85,8 @@
 
 ## 테스트
 
-`Test/Scenarios/Party*.ps1` 9개 (`PartyInvite`, `PartyInviteReject`, `PartyForm`, `PartyDecline`, `PartyNotLeader`, `PartyDisconnect`, `PartyInviteCancel`, `PartyLeave`, `PartyKick`). 내용은 `Test/README.md` 표.
-DummyClient 옵션: `--party-invite`, `--party-reply accept|decline`, `--party-reject-test`, `--party-invite-in-party`, `--party-leave-at N`, `--party-kick-at N`.
+`Test/Scenarios/Party*.ps1` 10개 (`PartyInvite`, `PartyInviteReject`, `PartyForm`, `PartyDecline`, `PartyNotLeader`, `PartyDisconnect`, `PartyInviteCancel`, `PartyLeave`, `PartyKick`, `PartySetLeader`). 내용은 `Test/README.md` 표.
+DummyClient 옵션: `--party-invite`, `--party-reply accept|decline`, `--party-reject-test`, `--party-invite-in-party`, `--party-leave-at N`, `--party-kick-at N`, `--party-lead-at N`.
 
 시나리오가 없는 것: 수락 순간의 재검사 분기 (`NOT_LEADER`, `PARTY_FULL`, 방어용 `CANCELED`). 답장을 늦추는 옵션이 필요하다. 파티가 없을 때 탈퇴(`party_id` 0만 다시 보냄).
 
@@ -90,7 +94,6 @@ DummyClient 옵션: `--party-invite`, `--party-reply accept|decline`, `--party-r
 
 | 기능 | 들어갈 곳 |
 |---|---|
-| 파티장 위임 | `leaderId` 변경 -> `SendPartyInfo` |
 | 파티 채팅 | 채팅 채널에 파티 추가 -> `HandleChat`에 분기 |
 | 경험치 분배 | `Room::GiveExp` 한 곳 |
 | 몰린 곳에서 파티원 우선 표시 | `Room::ViewPriority` (확장 지점 주석 있음) |

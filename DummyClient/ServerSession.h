@@ -59,6 +59,7 @@ public:
 	uint64			partyId = 0;		// S_PARTY_INFO로 받은 내 파티 (0 = 없음). --party-invite-in-party가 봄
 	bool			partyLeaveSent = false;	// --party-leave-at: 탈퇴를 보냈는지 (한 번만)
 	bool			partyKickSent = false;	// --party-kick-at: 강퇴 요청 묶음을 보냈는지 (한 번만)
+	bool			partyLeadSent = false;	// --party-lead-at: 위임 요청 묶음을 보냈는지 (한 번만)
 
 private:
 	int32 _clientId = 0;	// 이 프로세스 안에서 1, 2, 3 ... (로그 구분용)
@@ -85,6 +86,7 @@ enum class PartyReply { None, Accept, Decline };
 extern PartyReply GPartyReply;
 extern int32 GPartyLeaveAt;		// --party-leave-at N: S_PARTY_INFO의 파티가 N명 이상이 되면 한 번 탈퇴 (0 = 안 함)
 extern int32 GPartyKickAt;		// --party-kick-at N: 파티가 N명 이상이 되면 한 번 강퇴 요청 묶음 (자기 자신, 없는 id, 마지막 파티원. 0 = 안 함)
+extern int32 GPartyLeadAt;		// --party-lead-at N: 파티가 N명 이상이 되면 한 번 위임 요청 묶음 (자기 자신, 없는 id, 마지막 파티원. 0 = 안 함)
 extern bool GPickupTest;	// --pickup-test: S_PING(1초)마다 C_PICKUP (서버가 주울 게 있으면 가장 가까운 것을 줌)
 extern bool GMoveItemTest;	// --move-item-test: 인벤토리에 젤리 50/10, 검 2개가 생기면 옮기기 / 바꾸기 / 합치기 / 거절 3종을 보냄
 extern bool GBot;		// --bot: 부하 테스트용. ±GBotArea 안의 무작위 지점을 계속 돌아다니고, 받은 패킷마다 찍는 로그는 끔

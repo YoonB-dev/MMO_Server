@@ -2019,21 +2019,20 @@ void Room::HandlePartyLeave(PlayerRef player)
 	SendNoParty(player);
 }
 
-// C_PARTY_KICK: 파티장이 파티원을 내보냄 -> 대상에게 KICKED + "파티 없음", 남은 사람에게 S_PARTY_INFO (1명 남으면 해체)
-//   검사 순서: 내가 파티 없음(화면 맞춰 줌) -> 파티장 아님 -> 자기 자신(탈퇴를 쓰면 됨) -> 대상이 내 파티에 없음
+// 파티장이 파티원 한 명에게 하는 일(강퇴, 위임)의 공통 앞부분
+//   검사 순서: 내가 파티 없음(화면 맞춰 줌) -> 파티장 아님 -> 자기 자신 -> 대상이 내 파티에 없음
+//   거절이면 응답(S_PARTY_INFO 0 또는 S_PARTY_RESULT)까지 보내고 false. 통과하면 true + outParty, outTarget을 채움
 //   시야는 안 봄 (파티 창에서 누름. 파티원은 멀리 있어도 됨)
-//   대상이 보낸 초대는 그대로 둠: 파티원은 초대를 못 보내서, 남아 있다면 파티에 들기 전에 보낸 "같이 파티를 만들자" 초대
-void Room::HandlePartyKick(PlayerRef player, uint64 targetId)
+//   outParty는 "포인터 변수 자체"의 참조 (Party*&): 여기서 대입하면 부르는 쪽 변수가 바뀜
+//   확장: 파티장만 하는 다른 일도 이 함수로 시작
+bool Room::CheckLeaderOnMember(const PlayerRef& player, uint64 targetId, const char* action, Party*& outParty, PlayerRef& outTarget)
 {
 	const uint64 myId = player->GetObjectId();
-	if (_players.count(myId) == 0)
-		return;		// 줄에 들어오기 전에 나감
-
 	Party* party = _partyManager.FindParty(player->partyId);
 	if (party == nullptr)
 	{
 		SendNoParty(player);	// 클라 화면이 늦음 (그사이 해체 등) -> 맞춰 줌
-		return;
+		return false;
 	}
 
 	PlayerRef target = FindPlayer(targetId);
@@ -2047,16 +2046,54 @@ void Room::HandlePartyKick(PlayerRef player, uint64 targetId)
 
 	if (reject != Protocol::PARTY_RESULT_NONE)
 	{
-		LogLine() << "[Party] reject kick: player " << myId << " -> " << targetId << ", reason " << Protocol::PartyResult_Name(reject);
+		LogLine() << "[Party] reject " << action << ": player " << myId << " -> " << targetId << ", reason " << Protocol::PartyResult_Name(reject);
 		SendPartyResult(player, reject, targetId, "", 0);
-		return;
+		return false;
 	}
+
+	outParty = party;
+	outTarget = target;
+	return true;
+}
+
+// C_PARTY_KICK: 파티장이 파티원을 내보냄 -> 대상에게 KICKED + "파티 없음", 남은 사람에게 S_PARTY_INFO (1명 남으면 해체)
+//   검사는 CheckLeaderOnMember (자기 자신이면 SELF: 파티장이 나가려면 탈퇴를 쓰면 됨)
+//   대상이 보낸 초대는 그대로 둠: 파티원은 초대를 못 보내서, 남아 있다면 파티에 들기 전에 보낸 "같이 파티를 만들자" 초대
+void Room::HandlePartyKick(PlayerRef player, uint64 targetId)
+{
+	const uint64 myId = player->GetObjectId();
+	if (_players.count(myId) == 0)
+		return;		// 줄에 들어오기 전에 나감
+
+	Party* party = nullptr;
+	PlayerRef target;
+	if (CheckLeaderOnMember(player, targetId, "kick", party, target) == false)
+		return;
 
 	// 로그는 RemoveFromParty 전에: 해체되면 party가 가리키던 자리가 사라짐 -> 이 뒤로 party를 쓰지 않음
 	LogLine() << "[Party] player " << targetId << " kicked from party " << party->partyId << " by " << myId;
 	RemoveFromParty(target);
 	SendPartyResult(target, Protocol::PARTY_RESULT_KICKED, myId, player->GetObjectInfo().name(), 0);
 	SendNoParty(target);
+}
+
+// C_PARTY_SET_LEADER: 파티장을 다른 파티원에게 넘김 -> 파티원 전원에게 S_PARTY_INFO (leader_id만 바뀜, 순서 그대로)
+//   예전 파티장이 보내 둔 초대는 그대로 둠: 수락 때 재검사(NOT_LEADER)에 걸려서 받은 사람은 CANCELED
+//   위임은 파티를 지우지 않으므로 SetLeader 뒤에도 party를 써도 됨
+void Room::HandlePartySetLeader(PlayerRef player, uint64 targetId)
+{
+	const uint64 myId = player->GetObjectId();
+	if (_players.count(myId) == 0)
+		return;		// 줄에 들어오기 전에 나감
+
+	Party* party = nullptr;
+	PlayerRef target;
+	if (CheckLeaderOnMember(player, targetId, "set leader", party, target) == false)
+		return;
+
+	_partyManager.SetLeader(*party, targetId);
+	LogLine() << "[Party] party " << party->partyId << " leader " << myId << " -> " << targetId;
+	SendPartyInfo(*party);
 }
 
 // 초대 만료: 번호가 같은 초대가 아직 있으면 지우고 양쪽에 EXPIRED
