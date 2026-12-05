@@ -14,7 +14,7 @@
 | `C_PARTY_SET_LEADER` | C->S | `target_id` | 파티 창에서 파티원 선택 -> "파티장 위임" (파티장만). 응답은 `S_PARTY_INFO` (`leader_id`가 바뀜) |
 | `S_PARTY_RESULT` | S->C | `result`, `other_id`, `other_name`, `invite_id` | 결과와 알림 전부 (아래 표) |
 | `C_PARTY_LEAVE` | C->S | 없음 | 파티 창 "탈퇴". 응답은 `S_PARTY_INFO` (나에게 `party_id` 0) |
-| `S_PARTY_INFO` | S->C | `party_id`, `leader_id`, `members[]`(`object_id`, `name`, `level`) | 파티가 바뀔 때마다 파티원 전원에게 목록 전체. `party_id` 0 = 파티 없음 |
+| `S_PARTY_INFO` | S->C | `party_id`, `leader_id`, `members[]`(`object_id`, `name`, `level`) | 파티가 바뀔 때마다, 그리고 파티원이 레벨업할 때 파티원 전원에게 목록 전체. `party_id` 0 = 파티 없음 |
 
 `invite_id`는 번호표다. 답장, 만료, 취소는 모두 이 번호로 어떤 초대인지 가린다.
 옛 팝업의 답장이나 늦게 울린 만료 타이머가 새 초대를 건드리지 않는다.
@@ -57,6 +57,7 @@
 | `ExpirePartyInvite` | 같은 번호의 초대가 아직 있으면 양쪽에 `EXPIRED` |
 | `CancelPartyInvitesOf` | `Leave`, `HandlePartyLeave`에서: 받은 / 보낸 초대를 지우고 상대에게 `CANCELED` |
 | `RemoveFromParty` | `Leave`, `HandlePartyLeave`, `HandlePartyKick`에서: 파티에서 뺌 -> 2명 이상 남으면 `S_PARTY_INFO`, 1명이면 해체 + `S_PARTY_INFO{party_id 0}` |
+| `GiveExp` | 처치자가 레벨업했고 파티 중이면 파티원 전원에게 `S_PARTY_INFO` (`S_LEVEL_UP`은 보이는 사람에게만 가서, 멀리 있는 파티원의 파티 창 레벨용) |
 
 검사 순서 (`HandlePartyInvite`): 자기 자신 -> 없음 / 시야 밖 -> 쿨타임 -> 파티장인가 -> 가득 -> 상대가 파티 중 -> 상대가 다른 초대를 받는 중.
 
@@ -73,6 +74,7 @@
 - **이름표 색:** `S_PARTY_INFO`를 받으면 파티원 id 집합을 통째로 바꾸고, 예전 집합과 새 집합에 든 캐릭터의 이름표를 다시 칠한다.
   - `S_SPAWN`으로 새로 보이는 플레이어도 집합을 보고 칠한다.
   - `party_id` 0이면 집합을 비운다. `leader_id`로 파티장 표시(선택).
+- **파티 창 레벨:** `S_PARTY_INFO`의 `members[].level`로 갱신한다. 레벨업 때도 같은 구성의 목록이 다시 오므로, 가입 / 탈퇴 / 파티장 알림은 이전 목록과 비교해서 달라졌을 때만 띄운다.
 - 위치를 싣지 않아서 m -> cm 변환이나 축 변환은 필요 없다. UI 변경은 게임 스레드에서.
 
 ## 설정
@@ -88,7 +90,7 @@
 `Test/Scenarios/Party*.ps1` 10개 (`PartyInvite`, `PartyInviteReject`, `PartyForm`, `PartyDecline`, `PartyNotLeader`, `PartyDisconnect`, `PartyInviteCancel`, `PartyLeave`, `PartyKick`, `PartySetLeader`). 내용은 `Test/README.md` 표.
 DummyClient 옵션: `--party-invite`, `--party-reply accept|decline`, `--party-reject-test`, `--party-invite-in-party`, `--party-leave-at N`, `--party-kick-at N`, `--party-lead-at N`.
 
-시나리오가 없는 것: 수락 순간의 재검사 분기 (`NOT_LEADER`, `PARTY_FULL`, 방어용 `CANCELED`). 답장을 늦추는 옵션이 필요하다. 파티가 없을 때 탈퇴(`party_id` 0만 다시 보냄).
+시나리오가 없는 것: 수락 순간의 재검사 분기 (`NOT_LEADER`, `PARTY_FULL`, 방어용 `CANCELED`). 답장을 늦추는 옵션이 필요하다. 파티가 없을 때 탈퇴(`party_id` 0만 다시 보냄). 파티원 레벨업 때 다시 보내는 `S_PARTY_INFO` (파티 중에 사냥하는 봇 옵션이 필요하다).
 
 ## 확장
 
