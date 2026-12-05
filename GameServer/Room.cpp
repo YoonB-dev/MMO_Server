@@ -1481,6 +1481,10 @@ void Room::GiveExp(uint64 killerId, int32 amount)
 		upPkt.set_object_id(killerId);
 		upPkt.set_level(killer->GetLevel());
 		BroadcastToViewers(*killer, ClientPacketHandler::MakeSendBuffer(upPkt));	// 처치자 본인 포함
+
+		// 파티 중이면 파티원 전원에게 목록을 다시 (파티 창의 레벨. S_LEVEL_UP은 보이는 사람에게만 가므로 멀리 있는 파티원용)
+		if (Party* party = _partyManager.FindParty(killer->partyId))
+			SendPartyInfo(*party);
 	}
 }
 
@@ -2127,7 +2131,7 @@ void Room::SendPartyResult(const PlayerRef& to, Protocol::PartyResult result, ui
 
 // S_PARTY_INFO: 목록 전체를 파티원 전원에게 (패킷 하나를 만들어 같은 버퍼를 여러 명에게)
 //   members는 항상 접속 중 (끊기면 Leave에서 빠짐). 못 찾은 사람을 빼는 건 방어용
-//   level은 보낸 순간의 값 (확장: GiveExp에서 레벨업한 사람이 파티 중이면 다시 보냄)
+//   level은 보낸 순간의 값 (레벨업하면 GiveExp가 다시 보냄)
 void Room::SendPartyInfo(const Party& party)
 {
 	Protocol::S_PARTY_INFO pkt;
