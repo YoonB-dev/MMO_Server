@@ -187,6 +187,7 @@ void DBQueue::LoadCharacter(GameSessionRef session, int64 accountId, int64 chara
 	}
 
 	PlayerRef player = MakeShared<Player>(session, data);
+	player->SetRoom(GRoom);		// 첫 방 = 필드. SetPlayer보다 먼저: 성공한 직후 끊기면 OnDisconnected가 이 방으로 Leave를 보내야 함
 	if (session->SetPlayer(player) == false)
 		return;		// 불러오는 사이 끊김 -> 입장시키지 않음
 
