@@ -210,6 +210,20 @@ public:
 	// 연결이 이미 끊겼으면 nullptr
 	GameSessionRef	GetSession() { return _session.lock(); }
 
+	// 지금 있는(곧 들어갈) 방. 패킷 핸들러(IOCP 워커 여러 개)가 읽고, DB 줄 / Room 줄이 바꿈 -> 락
+	//   읽기(패킷마다)가 대부분이고 쓰기(입장, 방 옮기기)는 드묾 -> 읽기끼리는 같이 들어가는 RW 락
+	//   방이 이미 사라졌으면 nullptr
+	RoomRef	GetRoom()
+	{
+		READ_LOCK;
+		return _room.lock();
+	}
+	void	SetRoom(const RoomRef& room)
+	{
+		WRITE_LOCK;
+		_room = room;
+	}
+
 	// 죽음 = HP 0. 따로 상태를 두지 않음 (HP와 상태가 어긋날 일이 없게)
 	bool	IsDead() { return GetStatInfo()->hp() == 0; }
 
@@ -326,6 +340,8 @@ public:
 	uint64	partyId = 0;				// 0 = 파티 없음. 바꾸는 곳은 Room의 파티 함수만 (_partyManager의 members와 항상 같이 바꿈)
 
 private:
+	USE_LOCK;							// _room 전용 (나머지 멤버는 Room 줄 안에서만 만져서 락 없음)
+	weak_ptr<class Room>	_room;		// Room이 _players로 Player를 shared_ptr로 들고 있으므로 이쪽은 weak (순환 참조 방지)
 	weak_ptr<GameSession>	_session;	// 세션이 Player를 shared_ptr로 들고 있으므로 이쪽은 weak (순환 참조 방지)
 	int64					_characterId = 0;	// player_character의 character_id (저장할 때 어느 줄인지)
 	int64					_accountId = 0;		// 토큰의 sub (같은 계정 동시 접속 관리용)

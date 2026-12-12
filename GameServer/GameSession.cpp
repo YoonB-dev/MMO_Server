@@ -23,9 +23,15 @@ void GameSession::OnDisconnected()
 		_player = nullptr;
 	}
 
-	// 입장한 상태였으면 방에서 내보냄 (실제 제거와 저장 요청은 Room의 JobQueue에서). DoAsync는 락 밖에서
+	// 입장한 상태였으면 지금 있는 방에서 내보냄 (실제 제거와 저장 요청은 그 방의 JobQueue에서). DoAsync는 락 밖에서
+	//   방을 못 찾으면(이미 사라진 방) 필드로: Leave는 방에 없어도 저장 + 접속 목록 정리는 반드시 해서 계정이 안 묶임
 	if (player != nullptr)
-		GRoom->DoAsync(&Room::Leave, player);
+	{
+		RoomRef room = player->GetRoom();
+		if (room == nullptr)
+			room = GRoom;
+		room->DoAsync(&Room::Leave, player);
+	}
 }
 
 PlayerRef GameSession::GetPlayer()

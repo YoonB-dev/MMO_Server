@@ -15,9 +15,9 @@
 #include <chrono>
 #include <random>
 
-// Room: 게임 월드 하나 (전역 GRoom). JobQueue라서 이 객체의 함수는 한 번에 한 스레드만 실행함
+// Room: 게임 월드 하나 (지금은 필드 방 GRoom 하나). JobQueue라서 이 객체의 함수는 한 번에 한 스레드만 실행함
 //   -> _players, _monsters와 플레이어/몬스터 상태는 Room 안에서만 만지고 락이 없음
-//   패킷 핸들러(IOCP 워커)는 직접 만지지 않고 DoAsync로 일을 넘김
+//   패킷 핸들러(IOCP 워커)는 직접 만지지 않고 그 플레이어의 방(Player::GetRoom)에 DoAsync로 일을 넘김
 //
 // 틱 (50ms마다 DoTimer로 다음 틱 예약)
 //   1초마다   ResetInputCounts, UpdatePlayerStats (자연 회복)
@@ -53,7 +53,8 @@
 //   -> 수락이면 다시 검사 -> A가 파티장인 파티를 만들거나 A의 파티에 추가 -> 파티원 전원에게 S_PARTY_INFO (클라는 이 목록으로 이름표 색)
 //   끊기면(Leave) 걸린 초대 취소(상대에게 CANCELED) + 파티에서 빠짐 (파티장은 members[0]이 이어받음, 1명 남으면 해체 -> party_id 0)
 
-// main에서 생성 (전역 변수 초기화 시점에는 ServerCore의 GMemory가 아직 없을 수 있음)
+// 필드 방. main에서 생성 (전역 변수 초기화 시점에는 ServerCore의 GMemory가 아직 없을 수 있음)
+//   입장할 때 DB 줄이 Player::SetRoom(GRoom)으로 첫 방을 정함
 RoomRef GRoom;
 
 void Room::SetMonsterSendPolicy(const MoveSendPolicy* policy)

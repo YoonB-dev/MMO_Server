@@ -11,7 +11,8 @@ class MoveSendPolicy;
 struct MonsterSpawnData;
 struct SkillData;
 
-// 게임 월드(전역 방 하나). 입장/퇴장/이동/전투는 전부 DoAsync로 이 JobQueue에 넣어서 한 줄로 처리한다 (흐름은 Room.cpp 맨 위)
+// 게임 월드 하나 (지금은 필드 방 GRoom 하나). 플레이어는 Player::GetRoom으로 자기 방을 앎
+//   입장/퇴장/이동/전투는 전부 DoAsync로 이 JobQueue에 넣어서 한 줄로 처리한다 (흐름은 Room.cpp 맨 위)
 class Room : public JobQueue
 {
 	enum : uint64
