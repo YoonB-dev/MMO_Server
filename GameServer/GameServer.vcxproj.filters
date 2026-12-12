@@ -63,6 +63,9 @@
     <ClCompile Include="DBQueue.cpp">
       <Filter>Game</Filter>
     </ClCompile>
+    <ClCompile Include="RoomManager.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
     <ClCompile Include="SendQueue.cpp">
       <Filter>Game</Filter>
     </ClCompile>
@@ -123,6 +126,9 @@
       <Filter>Session</Filter>
     </ClInclude>
     <ClInclude Include="DBQueue.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="RoomManager.h">
       <Filter>Game</Filter>
     </ClInclude>
     <ClInclude Include="SendQueue.h">

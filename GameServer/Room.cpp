@@ -8,6 +8,7 @@
 #include "GameData.h"
 #include "DBQueue.h"
 #include "SendQueue.h"
+#include "RoomManager.h"
 #include "Drop.h"
 #include <cmath>
 #include <limits>
@@ -15,7 +16,7 @@
 #include <chrono>
 #include <random>
 
-// Room: 게임 월드 하나 (지금은 필드 방 GRoom 하나). JobQueue라서 이 객체의 함수는 한 번에 한 스레드만 실행함
+// Room: 게임 월드 하나 (지금은 필드 채널, 채널마다 하나. 목록과 배정은 RoomManager). JobQueue라서 이 객체의 함수는 한 번에 한 스레드만 실행함
 //   -> _players, _monsters와 플레이어/몬스터 상태는 Room 안에서만 만지고 락이 없음
 //   패킷 핸들러(IOCP 워커)는 직접 만지지 않고 그 플레이어의 방(Player::GetRoom)에 DoAsync로 일을 넘김
 //
@@ -52,10 +53,6 @@
 //   답장(C_PARTY_INVITE_REPLY -> HandlePartyInviteReply): 번호표 확인 -> 거절이면 A에게 DECLINED
 //   -> 수락이면 다시 검사 -> A가 파티장인 파티를 만들거나 A의 파티에 추가 -> 파티원 전원에게 S_PARTY_INFO (클라는 이 목록으로 이름표 색)
 //   끊기면(Leave) 걸린 초대 취소(상대에게 CANCELED) + 파티에서 빠짐 (파티장은 members[0]이 이어받음, 1명 남으면 해체 -> party_id 0)
-
-// 필드 방. main에서 생성 (전역 변수 초기화 시점에는 ServerCore의 GMemory가 아직 없을 수 있음)
-//   입장할 때 DB 줄이 Player::SetRoom(GRoom)으로 첫 방을 정함
-RoomRef GRoom;
 
 void Room::SetMonsterSendPolicy(const MoveSendPolicy* policy)
 {
@@ -342,7 +339,8 @@ void Room::LogStats(uint64 now)
 		<< ", monster moves " << _monsterMovesSent << " (" << _monsterSendPolicy->Name() << ")"
 		<< ", players " << _players.size() << ", monsters " << _monsters.size()
 		<< ", sent " << _sentPackets << " packets " << (_sentBytes / 1024) << " KB"
-		<< ", interval max " << (_intervalMaxUs / 1000.0) << "ms";	// 맨 끝에 붙임 -> 앞부분 모양이 그대로라 Run-Load.ps1이 그대로 읽음
+		<< ", interval max " << (_intervalMaxUs / 1000.0) << "ms"
+		<< ", channel " << _channel;	// 맨 끝에 붙임 -> 앞부분 모양이 그대로라 Run-Load.ps1이 그대로 읽음
 
 	// 틱 7조각 + 가장 느린 틱 (Run-Load.ps1의 [Room] tick 정규식은 "tick (숫자)," 모양이라 아래 두 줄에는 안 걸림)
 	//   LogLine을 이름 있는 변수로 만들어서 for문으로 이어 붙임 -> 블록 끝에서 소멸하며 한 줄로 출력
@@ -372,7 +370,7 @@ void Room::LogStats(uint64 now)
 				<< " write max " << (_tickStats.logWrite[i].maxUs / 1000.0);
 			any = true;
 		}
-		line << ") ms";
+		line << ") ms, channel " << _channel;
 	}
 	{
 		const SlowTick& s = _slowTick;
@@ -423,7 +421,7 @@ void Room::LogStats(uint64 now)
 		// views 조각 안: select(고르기 + 항목 넣기) / send(MakeSendBuffer + SendTo), 합과 한 명 최대 + views 동안 CPU를 쓴 비율
 		line << ", views (select " << (s.view.selectUs / 1000.0) << " max " << (s.view.selectMaxUs / 1000.0)
 			<< ", send " << (s.view.sendUs / 1000.0) << " max " << (s.view.sendMaxUs / 1000.0) << ") ms busy " << busyPercent(s.viewCycles, s.partUs[4]) << "%";
-		line << ", at " << at;
+		line << ", at " << at << ", channel " << _channel;
 	}
 	_tickStats = TickStats{};
 	_slowTick = SlowTick{};
@@ -901,6 +899,9 @@ void Room::Leave(PlayerRef player)
 	//   안 보내면 DB 줄의 접속 목록에 계속 남아서 그 계정이 다시 못 들어옴
 	//   값은 지금 복사해서 넘김 (DB 줄은 이 복사본만 봄 -> Player를 같이 만지지 않음)
 	GDBRouter->RequestLeave(player->ToCharacterData());
+
+	// 채널 인원에서 뺌 (Leave는 배정된 플레이어마다 꼭 한 번 -> 배정 한 번에 빼기 한 번)
+	GRoomManager->ReleaseField(_channel);
 }
 
 void Room::SetSaveInterval(uint64 seconds)

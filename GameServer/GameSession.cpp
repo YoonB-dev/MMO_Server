@@ -4,6 +4,7 @@
 #include "ClientPacketHandler.h"
 #include "Player.h"
 #include "Room.h"
+#include "RoomManager.h"
 
 void GameSession::OnConnected()
 {
@@ -24,12 +25,12 @@ void GameSession::OnDisconnected()
 	}
 
 	// 입장한 상태였으면 지금 있는 방에서 내보냄 (실제 제거와 저장 요청은 그 방의 JobQueue에서). DoAsync는 락 밖에서
-	//   방을 못 찾으면(이미 사라진 방) 필드로: Leave는 방에 없어도 저장 + 접속 목록 정리는 반드시 해서 계정이 안 묶임
+	//   방을 못 찾으면(이미 사라진 방) 채널 1로: Leave는 방에 없어도 저장 + 접속 목록 정리는 반드시 해서 계정이 안 묶임
 	if (player != nullptr)
 	{
 		RoomRef room = player->GetRoom();
 		if (room == nullptr)
-			room = GRoom;
+			room = GRoomManager->DefaultField();
 		room->DoAsync(&Room::Leave, player);
 	}
 }

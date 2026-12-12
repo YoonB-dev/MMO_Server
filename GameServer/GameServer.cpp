@@ -6,6 +6,7 @@
 #include "DBConnectionPool.h"
 #include "DBBind.h"
 #include "Room.h"
+#include "RoomManager.h"
 #include "MoveSendPolicy.h"
 #include "GameData.h"
 #include "JwtVerifier.h"
@@ -321,7 +322,8 @@ void ApplyInventorySize(int argc, char* argv[])
 }
 
 // GameServer.exe [--load-monsters N] [--load-area M]  (부하 테스트용 몬스터 N마리를 ±M m에 추가. 기본 0마리, 100m)
-void ApplyLoadMonsterOptions(int argc, char* argv[])
+//   채널마다 N마리 (전체는 N x 채널 수)
+void ApplyLoadMonsterOptions(const RoomRef& room, int argc, char* argv[])
 {
 	int32 count = 0;
 	float area = 100.f;
@@ -332,23 +334,57 @@ void ApplyLoadMonsterOptions(int argc, char* argv[])
 		else if (string(argv[i]) == "--load-area")
 			area = static_cast<float>(::atof(argv[i + 1]));
 	}
-	GRoom->SetLoadMonsters(count, area);
+	room->SetLoadMonsters(count, area);
 }
 
 // GameServer.exe [--load-boss <monster_id>]  (부하 테스트용 보스 한 마리를 (0, 0)에. 기본 0 = 없음)
 //   몬스터 번호를 받음: 나중에 다른 보스 종류도 같은 옵션으로 잴 수 있게 (지금은 data_monster의 TestBoss = 2)
-void ApplyLoadBossOption(int argc, char* argv[])
+void ApplyLoadBossOption(const RoomRef& room, int argc, char* argv[])
 {
 	for (int32 i = 1; i + 1 < argc; i++)
 	{
 		if (string(argv[i]) == "--load-boss")
-			GRoom->SetLoadBoss(::atoi(argv[i + 1]));
+			room->SetLoadBoss(::atoi(argv[i + 1]));
 	}
+}
+
+// GameServer.exe [--channels N]  (필드 채널 수, 기본 1. 채널마다 방 하나 = 같은 필드를 N벌, 서로 안 보임)
+int32 ParseChannelCount(int argc, char* argv[])
+{
+	int32 count = 1;
+	for (int32 i = 1; i + 1 < argc; i++)
+	{
+		if (string(argv[i]) == "--channels")
+			count = ::atoi(argv[i + 1]);
+	}
+	return (std::max)(count, 1);	// 0이나 글자를 줘도 채널 1개는 있어야 입장할 곳이 있음
+}
+
+// 필드 채널 생성 -> 실행 인자 적용 -> 몬스터 스폰과 첫 틱 예약 -> 목록에 등록 (워커 스레드가 뜨기 전)
+void CreateFieldChannels(int argc, char* argv[], const MoveSendPolicy* monsterSendPolicy)
+{
+	GRoomManager = MakeShared<RoomManager>();
+	const int32 channelCount = ParseChannelCount(argc, argv);
+	for (int32 channel = 1; channel <= channelCount; channel++)
+	{
+		RoomRef room = MakeShared<Room>(channel);
+		room->SetMonsterSendPolicy(monsterSendPolicy);
+		room->SetSaveInterval(ParseSaveIntervalSec(argc, argv));
+		room->SetDropLifetime(ParseDropLifetimeSec(argc, argv));
+		room->SetMaxDrops(ParseMaxDrops(argc, argv));
+		room->SetMaxVisiblePlayers(ParseMaxVisiblePlayers(argc, argv));
+		room->SetPartyInviteExpire(ParsePartyInviteExpireSec(argc, argv));
+		ApplyLoadMonsterOptions(room, argc, argv);
+		ApplyLoadBossOption(room, argc, argv);
+		room->Start();
+		GRoomManager->AddField(room);
+	}
+	LogLine() << "[Server] field channels: " << channelCount;
 }
 
 // 시작 순서 (메인 스레드)
 //   설정(config.ini) -> 토큰 검증기([Auth]) -> DB 접속 + 확인 쿼리 -> 기획 데이터 로드(LoadGameData)
-//   -> DB 줄 생성(연결 수만큼) -> Room 생성, 몬스터 스폰, 첫 틱 예약 -> 서버 열기(listen) -> 워커 스레드
+//   -> DB 줄 생성(연결 수만큼) -> 필드 채널(Room) 생성, 몬스터 스폰, 첫 틱 예약 -> 서버 열기(listen) -> 워커 스레드
 //   DB와 기획 데이터를 워커보다 먼저 준비하므로, 이후 여러 스레드가 락 없이 읽기만 함
 int main(int argc, char* argv[])
 {
@@ -396,17 +432,8 @@ int main(int argc, char* argv[])
 	GDBRouter->Init(DB_CONNECTION_COUNT);	// DB 줄 수 = 연결 수 (줄마다 10초 [DB] 통계)
 	GSendRouter = MakeShared<SendRouter>();	// 틱 끝 송신(WSASend)을 Room 스레드 밖에서 (Room::FlushSends가 목록을 넘김)
 	GSendRouter->Init(SEND_QUEUE_COUNT);	// 줄마다 10초 [Send] 통계
-	GRoom = MakeShared<Room>();
-	GRoom->SetMonsterSendPolicy(monsterSendPolicy);
-	GRoom->SetSaveInterval(ParseSaveIntervalSec(argc, argv));
-	GRoom->SetDropLifetime(ParseDropLifetimeSec(argc, argv));
-	GRoom->SetMaxDrops(ParseMaxDrops(argc, argv));
-	GRoom->SetMaxVisiblePlayers(ParseMaxVisiblePlayers(argc, argv));
-	GRoom->SetPartyInviteExpire(ParsePartyInviteExpireSec(argc, argv));
 	ApplyInventorySize(argc, argv);
-	ApplyLoadMonsterOptions(argc, argv);
-	ApplyLoadBossOption(argc, argv);
-	GRoom->Start();
+	CreateFieldChannels(argc, argv, monsterSendPolicy);
 
 	ServerServiceRef service = StartServerService();
 	if (service == nullptr)
