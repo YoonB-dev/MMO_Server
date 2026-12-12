@@ -94,6 +94,7 @@
     <ClCompile Include="Monster.cpp" />
     <ClCompile Include="GameData.cpp" />
     <ClCompile Include="Room.cpp" />
+    <ClCompile Include="RoomManager.cpp" />
     <ClCompile Include="Grid.cpp" />
     <ClCompile Include="Party.cpp" />
     <ClCompile Include="ClientPacketHandler.cpp" />
@@ -121,6 +122,7 @@
     <ClInclude Include="Monster.h" />
     <ClInclude Include="GameData.h" />
     <ClInclude Include="Room.h" />
+    <ClInclude Include="RoomManager.h" />
     <ClInclude Include="Grid.h" />
     <ClInclude Include="Drop.h" />
     <ClInclude Include="Party.h" />

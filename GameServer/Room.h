@@ -11,7 +11,7 @@ class MoveSendPolicy;
 struct MonsterSpawnData;
 struct SkillData;
 
-// 게임 월드 하나 (지금은 필드 방 GRoom 하나). 플레이어는 Player::GetRoom으로 자기 방을 앎
+// 게임 월드 하나 (지금은 필드 채널. 목록은 RoomManager). 플레이어는 Player::GetRoom으로 자기 방을 앎
 //   입장/퇴장/이동/전투는 전부 DoAsync로 이 JobQueue에 넣어서 한 줄로 처리한다 (흐름은 Room.cpp 맨 위)
 class Room : public JobQueue
 {
@@ -103,6 +103,10 @@ class Room : public JobQueue
 	};
 
 public:
+	// explicit: Room(1)처럼 직접 쓸 때만 만들어짐 (int가 몰래 Room으로 바뀌지 않게)
+	explicit Room(int32 channel) : _channel(channel) {}
+	int32	GetChannel() const { return _channel; }	// 생성 뒤 안 바뀜 -> 어느 스레드에서 읽어도 안전
+
 	void	SetMonsterSendPolicy(const MoveSendPolicy* policy);	// Start 전에 main에서 한 번
 	void	SetSaveInterval(uint64 seconds);	// 주기 저장 간격 (Start 전에 main에서 한 번, 기본 60초)
 	void	SetLoadMonsters(int32 count, float area);	// 부하 테스트용 몬스터 추가 (Start 전에 main에서 한 번, 기본 0마리)
@@ -225,6 +229,7 @@ private:
 	void	FlushSends(FlushStats& out);						// 틱 맨 끝: 목록을 송신 줄로 넘김 (WSASend는 SendQueue에서) + 넘긴 수를 out에
 
 private:
+	const int32	_channel;	// 채널 번호 (1부터)
 	xunordered_map<uint64, PlayerRef>	_players;	// JobQueue 안에서만 접근 -> 락 없음
 	xunordered_map<uint64, MonsterRef>	_monsters;	// 위와 같음 (Start에서 채움)
 	xmap<uint64, DropRef>				_drops;		// 바닥 드랍. 정렬된 map: id 순 = 만든 순서 (id가 계속 커짐) -> begin()이 가장 오래된 드랍
@@ -345,5 +350,3 @@ private:
 	SkillRejectStats	_skillRejects;	// 스킬 요청 거절 이유별 횟수
 	TargetFailStats		_skillMisses;	// 빗나감 이유별 횟수 (S_SKILL target 0으로 나간 것)
 };
-
-extern RoomRef GRoom;
