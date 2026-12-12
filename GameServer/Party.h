@@ -8,7 +8,7 @@ struct PartyInvite
 	uint64	inviteeId = 0;
 };
 
-// 파티 하나. 파티원은 object id로만 (Player는 Room이 들고 있음)
+// 파티 하나. 파티원은 object id로만 (이름, 레벨, 세션은 PartyQueue가 들고 있음)
 struct Party
 {
 	uint64			partyId = 0;
@@ -17,9 +17,8 @@ struct Party
 };
 
 // 파티 자료 + 규칙 (초대 목록, 파티 목록)
-//   JobQueue가 아님: Room이 멤버로 들고 Room 줄 안에서만 부름 -> 락 없음
-//   플레이어 찾기, 패킷 보내기는 Room이 함. 여기는 id만 다룸
-//   (방이 여러 개가 되면 이 클래스를 따로 JobQueue로 옮기기 쉽게)
+//   JobQueue가 아님: PartyQueue가 멤버로 들고 파티 줄 안에서만 부름 -> 락 없음
+//   플레이어 찾기, 패킷 보내기는 PartyQueue가 함. 여기는 id만 다룸
 class PartyManager
 {
 public:
@@ -29,7 +28,7 @@ public:
 	//   돌려준 포인터는 바로 쓰고 버림 (다음 AddInvite에서 map이 늘어나면 가리키던 자리가 무효가 될 수 있음)
 	const PartyInvite*	FindInviteFor(uint64 inviteeId) const;
 
-	// 초대 저장 + 번호표 반환. 받은 초대가 없는 사람에게만 (Room이 FindInviteFor로 먼저 확인)
+	// 초대 저장 + 번호표 반환. 받은 초대가 없는 사람에게만 (PartyQueue가 FindInviteFor로 먼저 확인)
 	uint64	AddInvite(uint64 inviterId, uint64 inviteeId);
 
 	// 이 번호의 초대를 꺼냄: 목록에서 지우고 out에 복사. 없거나 번호가 다르면 false (out은 그대로)
@@ -45,7 +44,7 @@ public:
 	void	AddMember(Party& party, uint64 playerId);
 	// 파티에서 뺌. 파티장이 빠지면 남은 사람 중 가장 먼저 들어온 사람(members[0])이 파티장
 	void	RemoveMember(Party& party, uint64 playerId);
-	// 파티장 바꾸기 (위임). playerId는 이 파티의 파티원이어야 함 (Room이 확인)
+	// 파티장 바꾸기 (위임). playerId는 이 파티의 파티원이어야 함 (PartyQueue가 확인)
 	void	SetLeader(Party& party, uint64 playerId);
 	// 파티를 지움. 이 뒤로는 그 파티의 Party& / Party*를 쓰면 안 됨 (가리키던 자리가 사라짐)
 	void	DisbandParty(uint64 partyId);

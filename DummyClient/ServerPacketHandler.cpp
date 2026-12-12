@@ -58,7 +58,7 @@ static void SendPartySetLeader(PacketSessionRef& session, uint64 targetId)
 }
 
 // S_SPAWN에서 처음 본 다른 플레이어를 줄에 세움. --party-reject-test는 첫 사람으로 거절 묶음을 바로 보냄
-//   묶음 4개는 같은 세션에서 차례로 Room 줄에 들어가서 순서가 그대로 지켜짐:
+//   묶음 4개는 같은 세션에서 차례로 Room 줄 -> 파티 줄에 들어가서 순서가 그대로 지켜짐:
 //   자기 자신(SELF) -> 없는 id(TARGET_NOT_FOUND) -> X(INVITE_SENT, 쿨타임 시작) -> 바로 X 또(COOLDOWN: 쿨타임 검사가 "상대 바쁨"보다 먼저)
 static void UpdatePartyTargets(PacketSessionRef& session, const Protocol::S_SPAWN& pkt)
 {
@@ -980,6 +980,16 @@ bool Handle_S_PARTY_INFO(PacketSessionRef& session, Protocol::S_PARTY_INFO& pkt)
 		line << (i > 0 ? "," : "") << pkt.members(i).object_id();
 	Log(ClientIdOf(session), line.str());
 
+	// 파티원 레벨은 다른 줄에 (id:레벨). 윗줄 끝에 붙이면 "ids=...$"로 줄 끝까지 보는 시나리오가 깨짐
+	if (pkt.members_size() > 0)
+	{
+		ostringstream levels;
+		levels << "PARTY_LEVELS ";
+		for (int32 i = 0; i < pkt.members_size(); i++)
+			levels << (i > 0 ? "," : "") << pkt.members(i).object_id() << ":" << pkt.members(i).level();
+		Log(ClientIdOf(session), levels.str());
+	}
+
 	// --party-leave-at N: 파티가 N명 이상이 되면 한 번 탈퇴 (파티장 탈퇴 -> 승계, 보낸 초대 취소 확인용)
 	if (GPartyLeaveAt > 0 && me->partyLeaveSent == false && pkt.party_id() != 0 && pkt.members_size() >= GPartyLeaveAt)
 	{
@@ -990,7 +1000,7 @@ bool Handle_S_PARTY_INFO(PacketSessionRef& session, Protocol::S_PARTY_INFO& pkt)
 	}
 
 	// --party-kick-at N: 파티가 N명 이상이 되면 한 번: 자기 자신 -> 없는 id -> 마지막 파티원 (파티장이면 SELF, NOT_FOUND, 성공 / 파티원이면 NOT_LEADER x3)
-	//   같은 세션에서 보낸 패킷은 보낸 순서대로 Room 줄에 들어가서 결과 순서가 항상 같음
+	//   같은 세션에서 보낸 패킷은 보낸 순서대로 파티 줄에 들어가서 결과 순서가 항상 같음
 	if (GPartyKickAt > 0 && me->partyKickSent == false && pkt.party_id() != 0 && pkt.members_size() >= GPartyKickAt)
 	{
 		me->partyKickSent = true;

@@ -5,10 +5,11 @@
 #include "Room.h"
 #include "JwtVerifier.h"
 #include "DBQueue.h"
+#include "PartyQueue.h"
 
 // ClientPacketHandler.h는 빌드할 때마다 Protocol.proto에서 생성된다 (Common/protoc-21.12-win64/bin/GenPackets.bat)
 //   -> C_로 시작하는 패킷을 proto에 추가하면 여기에 Handle_C_XXX를 만들어야 링크된다
-// 핸들러는 IOCP 워커 스레드에서 동시에 실행됨 -> 게임 상태는 직접 만지지 않고 플레이어가 있는 방의 줄로 넘김 (DoAsyncInRoom)
+// 핸들러는 IOCP 워커 스레드에서 동시에 실행됨 -> 게임 상태는 직접 만지지 않고 플레이어가 있는 방의 줄(DoAsyncInRoom)이나 파티 줄(DoAsyncInParty)로 넘김
 PacketHandleFunc GPacketHandler[UINT16_MAX];
 
 // 입장한 플레이어의 요청을 그 플레이어가 지금 있는 방의 줄로 넘김 (게임 상태를 만지는 핸들러 공통 입구)
@@ -25,6 +26,18 @@ static bool DoAsyncInRoom(PacketSessionRef& session, void(Room::*func)(PlayerRef
 	if (room == nullptr)
 		return false;
 	room->DoAsync(func, player, std::move(args)...);	// args를 펼쳐서 하나씩 move (문자열 등을 Job으로 복사 없이)
+	return true;
+}
+
+// 파티 요청을 파티 줄로 넘김 (DoAsyncInRoom과 같은 모양). 방을 거치지 않음 -> 어느 방에 있든, 방을 옮기는 중이든 처리됨
+//   Player가 아니라 id만 넘김: 파티 줄은 Player를 만지지 않음 (id는 생성 뒤 안 바뀌어서 여기서 읽어도 안전)
+template<typename... Args>
+static bool DoAsyncInParty(PacketSessionRef& session, void(PartyQueue::*func)(uint64, Args...), Args... args)
+{
+	PlayerRef player = static_pointer_cast<GameSession>(session)->GetPlayer();
+	if (player == nullptr)
+		return false;	// 아직 입장 안 한 세션
+	GPartyQueue->DoAsync(func, player->GetObjectId(), std::move(args)...);
 	return true;
 }
 
@@ -105,34 +118,29 @@ bool Handle_C_MOVE_ITEM(PacketSessionRef& session, Protocol::C_MOVE_ITEM& pkt)
 	return DoAsyncInRoom(session, &Room::HandleMoveItem, pkt.from_slot(), pkt.to_slot());
 }
 
-// 파티 초대 / 답장: 검사와 처리는 Room 줄에서 (파티 상태와 시야 목록은 Room 안에서만 만짐)
+// 파티: 초대만 방을 거침 (상대가 내 화면에 보이는지는 방만 앎). 나머지는 바로 파티 줄로
 bool Handle_C_PARTY_INVITE(PacketSessionRef& session, Protocol::C_PARTY_INVITE& pkt)
 {
-	// 검사와 초대 저장은 Room 줄에서 (상대가 보이는지, 받은 초대 목록은 Room 안에서만 만짐)
 	return DoAsyncInRoom(session, &Room::HandlePartyInvite, pkt.target_id());
 }
 
 bool Handle_C_PARTY_INVITE_REPLY(PacketSessionRef& session, Protocol::C_PARTY_INVITE_REPLY& pkt)
 {
-	// 번호표 확인과 결성은 Room 줄에서 (초대 목록, 파티, 상대 상태는 Room 안에서만 만짐)
-	return DoAsyncInRoom(session, &Room::HandlePartyInviteReply, pkt.invite_id(), pkt.accept());
+	return DoAsyncInParty(session, &PartyQueue::HandleInviteReply, pkt.invite_id(), pkt.accept());
 }
 
 bool Handle_C_PARTY_LEAVE(PacketSessionRef& session, Protocol::C_PARTY_LEAVE& pkt)
 {
 	(void)pkt;		// 실을 게 없음 (누가 나가는지는 세션으로 앎)
-	// 파티 목록, 초대 목록은 Room 안에서만 만짐
-	return DoAsyncInRoom(session, &Room::HandlePartyLeave);
+	return DoAsyncInParty(session, &PartyQueue::HandleLeave);
 }
 
 bool Handle_C_PARTY_KICK(PacketSessionRef& session, Protocol::C_PARTY_KICK& pkt)
 {
-	// 파티장 검사, 파티원 확인은 Room 줄에서 (파티 목록은 Room 안에서만 만짐)
-	return DoAsyncInRoom(session, &Room::HandlePartyKick, pkt.target_id());
+	return DoAsyncInParty(session, &PartyQueue::HandleKick, pkt.target_id());
 }
 
 bool Handle_C_PARTY_SET_LEADER(PacketSessionRef& session, Protocol::C_PARTY_SET_LEADER& pkt)
 {
-	// 파티장 검사, 파티원 확인은 Room 줄에서 (파티 목록은 Room 안에서만 만짐)
-	return DoAsyncInRoom(session, &Room::HandlePartySetLeader, pkt.target_id());
+	return DoAsyncInParty(session, &PartyQueue::HandleSetLeader, pkt.target_id());
 }

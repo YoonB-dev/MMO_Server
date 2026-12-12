@@ -40,26 +40,40 @@
 
 ## 서버 구조
 
-- 자료: `Room`이 `PartyManager _partyManager`를 값으로 들고 있다 (`GameServer/Party.h`). JobQueue가 아니라 Room 줄 안에서만 쓰므로 락이 없다.
-  - `PartyManager`는 id만 다룬다: 초대 목록(받은 사람 -> 초대), 파티 목록(partyId -> Party).
-  - 플레이어 찾기와 패킷 보내기는 Room이 한다.
-- `Player::partyId`와 `Party::members`는 항상 같이 바뀐다.
-- 패킷 핸들러(IOCP 워커)는 `GRoom->DoAsync`로 넘기기만 한다.
+파티 일은 서버에 하나뿐인 **파티 줄**(`PartyQueue`, JobQueue)에서 전부 처리한다 (`GameServer/PartyQueue.h`). 방(채널, 던전)마다 두지 않으므로 파티원이 서로 다른 방에 있어도 파티가 유지된다.
 
-| 함수 (Room 스레드) | 하는 일 |
+- 파티 줄은 `Player`를 만지지 않는다. `Player`의 값은 그 방의 줄에서 계속 바뀌기 때문이다. 필요한 값만 복사해서 들고 있다 (`OnlinePlayer`: 이름, 레벨, 파티 번호, 초대 쿨타임, 세션).
+- `PartyManager`(`GameServer/Party.h`)는 id만 다루는 규칙이다: 초대 목록(받은 사람 -> 초대), 파티 목록(partyId -> Party). `PartyQueue`가 값으로 들고 있어서 락이 없다.
+- `OnlinePlayer::partyId`와 `Party::members`는 항상 같이 바뀐다.
+- 패킷은 틱 끝을 기다리지 않고 바로 보낸다 (`Session::Send`). `[Room]` 통계의 보낸 패킷 수에는 안 들어간다.
+
+누가 파티 줄에 일을 넣나 (전부 `DoAsync`로 넘기기만 하고 기다리지 않음):
+
+| 보내는 쪽 | 언제 | 함수 |
+|---|---|---|
+| DB 줄 (`LoadCharacter`) | 캐릭터를 불러온 뒤, `SetPlayer`보다 먼저 | `Login` |
+| `GameSession::OnDisconnected` | 끊김 (방을 옮길 때는 안 부름) | `Logout` |
+| 방 줄 (`Room::HandlePartyInvite`) | `C_PARTY_INVITE`. 상대가 보이는지는 방만 알아서 그것만 확인해서 넘김 | `HandleInvite` |
+| 방 줄 (`Room::GiveExp`) | 레벨업 | `UpdateLevel` |
+| 패킷 핸들러 (`DoAsyncInParty`) | 답장, 탈퇴, 강퇴, 위임 | `HandleInviteReply`, `HandleLeave`, `HandleKick`, `HandleSetLeader` |
+
+- `Login`이 `SetPlayer`보다 먼저인 이유: 나중에 넣으면 성공한 직후 끊겼을 때 `Logout`이 먼저 들어가서 나간 사람이 목록에 남는다.
+- 초대만 방을 거치므로, 초대 직후(1~2ms 안) 탈퇴를 보내면 탈퇴가 먼저 처리될 수 있다. 그 초대는 취소되지 않고 "새로 파티하자"는 초대로 남는다.
+
+| 함수 (파티 줄) | 하는 일 |
 |---|---|
-| `HandlePartyInvite` | 검사 -> 초대 저장 + 만료 `DoTimer` -> 받은 사람에게 `S_PARTY_INVITE`, 보낸 사람에게 `INVITE_SENT` |
-| `HandlePartyInviteReply` | 번호표로 초대를 꺼냄 -> 거절이면 `DECLINED` / 수락이면 다시 검사 -> 파티를 만들거나 추가 -> `S_PARTY_INFO` |
-| `HandlePartyLeave` | 파티 중이면 내가 보낸 초대 취소 + `RemoveFromParty` -> 나에게 `S_PARTY_INFO{party_id 0}` (파티가 없어도 보냄: 클라 화면을 맞춰 줌) |
+| `HandleInvite` | 검사 -> 초대 저장 + 만료 `DoTimer` -> 받은 사람에게 `S_PARTY_INVITE`, 보낸 사람에게 `INVITE_SENT` |
+| `HandleInviteReply` | 번호표로 초대를 꺼냄 -> 거절이면 `DECLINED` / 수락이면 다시 검사 -> 파티를 만들거나 추가 -> `S_PARTY_INFO` |
+| `HandleLeave` | 파티 중이면 내가 보낸 초대 취소 + `RemoveFromParty` -> 나에게 `S_PARTY_INFO{party_id 0}` (파티가 없어도 보냄: 클라 화면을 맞춰 줌) |
 | `CheckLeaderOnMember` | 파티장이 파티원에게 하는 일(강퇴, 위임)의 공통 검사: 내가 파티 없음(`party_id` 0 다시 보냄) -> 파티장 아님 -> 자기 자신 -> 대상이 내 파티에 없음. 거절이면 응답까지 보냄 |
-| `HandlePartyKick` | `CheckLeaderOnMember` -> `RemoveFromParty(대상)` -> 대상에게 `KICKED` + `S_PARTY_INFO{party_id 0}` |
-| `HandlePartySetLeader` | `CheckLeaderOnMember` -> `leaderId` 변경 -> 파티원 전원에게 `S_PARTY_INFO`. 예전 파티장이 보내 둔 초대는 수락 때 재검사(`NOT_LEADER`)에 걸림 |
-| `ExpirePartyInvite` | 같은 번호의 초대가 아직 있으면 양쪽에 `EXPIRED` |
-| `CancelPartyInvitesOf` | `Leave`, `HandlePartyLeave`에서: 받은 / 보낸 초대를 지우고 상대에게 `CANCELED` |
-| `RemoveFromParty` | `Leave`, `HandlePartyLeave`, `HandlePartyKick`에서: 파티에서 뺌 -> 2명 이상 남으면 `S_PARTY_INFO`, 1명이면 해체 + `S_PARTY_INFO{party_id 0}` |
-| `GiveExp` | 처치자가 레벨업했고 파티 중이면 파티원 전원에게 `S_PARTY_INFO` (`S_LEVEL_UP`은 보이는 사람에게만 가서, 멀리 있는 파티원의 파티 창 레벨용) |
+| `HandleKick` | `CheckLeaderOnMember` -> `RemoveFromParty(대상)` -> 대상에게 `KICKED` + `S_PARTY_INFO{party_id 0}` |
+| `HandleSetLeader` | `CheckLeaderOnMember` -> `leaderId` 변경 -> 파티원 전원에게 `S_PARTY_INFO`. 예전 파티장이 보내 둔 초대는 수락 때 재검사(`NOT_LEADER`)에 걸림 |
+| `ExpireInvite` | 같은 번호의 초대가 아직 있으면 양쪽에 `EXPIRED` |
+| `CancelInvitesOf` | `Logout`, `HandleLeave`에서: 받은 / 보낸 초대를 지우고 상대에게 `CANCELED` |
+| `RemoveFromParty` | `Logout`, `HandleLeave`, `HandleKick`에서: 파티에서 뺌 -> 2명 이상 남으면 `S_PARTY_INFO`, 1명이면 해체 + `S_PARTY_INFO{party_id 0}` |
+| `UpdateLevel` | 레벨 복사본을 바꾸고, 파티 중이면 파티원 전원에게 `S_PARTY_INFO` (`S_LEVEL_UP`은 보이는 사람에게만 가서, 멀리 있는 파티원의 파티 창 레벨용) |
 
-검사 순서 (`HandlePartyInvite`): 자기 자신 -> 없음 / 시야 밖 -> 쿨타임 -> 파티장인가 -> 가득 -> 상대가 파티 중 -> 상대가 다른 초대를 받는 중.
+검사 순서 (`HandleInvite`): 자기 자신 -> 없음 / 시야 밖 -> 쿨타임 -> 파티장인가 -> 가득 -> 상대가 파티 중 -> 상대가 다른 초대를 받는 중.
 
 ## 언리얼 클라이언트가 할 일
 
@@ -83,23 +97,23 @@
 |---|---|---|
 | 최대 인원 | 4 | `PartyManager::MAX_MEMBERS` |
 | 초대 만료 | 30초 | GameServer `--party-invite-expire-sec` (테스트에서 짧게) |
-| 초대 쿨타임 | 1초 (20틱) | `Room::PARTY_INVITE_COOLDOWN_TICKS` |
+| 초대 쿨타임 | 1초 | `PartyQueue::INVITE_COOLDOWN_US` |
 
 ## 테스트
 
-`Test/Scenarios/Party*.ps1` 10개 (`PartyInvite`, `PartyInviteReject`, `PartyForm`, `PartyDecline`, `PartyNotLeader`, `PartyDisconnect`, `PartyInviteCancel`, `PartyLeave`, `PartyKick`, `PartySetLeader`). 내용은 `Test/README.md` 표.
+`Test/Scenarios/Party*.ps1` 12개 (`PartyInvite`, `PartyInviteReject`, `PartyForm`, `PartyDecline`, `PartyNotLeader`, `PartyDisconnect`, `PartyInviteCancel`, `PartyLeave`, `PartyKick`, `PartySetLeader`, `PartyChannels`, `PartyLevelUp`). 내용은 `Test/README.md` 표.
 DummyClient 옵션: `--party-invite`, `--party-reply accept|decline`, `--party-reject-test`, `--party-invite-in-party`, `--party-leave-at N`, `--party-kick-at N`, `--party-lead-at N`.
 
-시나리오가 없는 것: 수락 순간의 재검사 분기 (`NOT_LEADER`, `PARTY_FULL`, 방어용 `CANCELED`). 답장을 늦추는 옵션이 필요하다. 파티가 없을 때 탈퇴(`party_id` 0만 다시 보냄). 파티원 레벨업 때 다시 보내는 `S_PARTY_INFO` (파티 중에 사냥하는 봇 옵션이 필요하다).
+시나리오가 없는 것: 수락 순간의 재검사 분기 (`NOT_LEADER`, `PARTY_FULL`, 방어용 `CANCELED`). 답장을 늦추는 옵션이 필요하다. 파티가 없을 때 탈퇴(`party_id` 0만 다시 보냄). 방을 옮겨도 파티가 남는지 (방 옮기기가 아직 없다).
 
 ## 확장
 
 | 기능 | 들어갈 곳 |
 |---|---|
-| 파티 채팅 | 채팅 채널에 파티 추가 -> `HandleChat`에 분기 |
-| 경험치 분배 | `Room::GiveExp` 한 곳 |
-| 몰린 곳에서 파티원 우선 표시 | `Room::ViewPriority` (확장 지점 주석 있음) |
+| 파티 채팅 | 채팅 채널에 파티 추가 -> `HandleChat`의 검사 뒤 파티 줄로 (다른 방의 파티원에게도 가게) |
+| 경험치 분배 | `Room::GiveExp` 한 곳. 방은 누가 파티원인지 모르므로 파티 줄이 방에 파티 번호를 알려 줘야 함 |
+| 몰린 곳에서 파티원 우선 표시 | `Room::ViewPriority` (확장 지점 주석 있음). 위와 같이 방이 파티 번호를 알아야 함 |
 | 재접속해도 파티 유지 | members를 캐릭터 id로 바꾸고, 끊긴 사람을 바로 빼지 않고 유예 타이머 |
-| 방이 여러 개 | `PartyManager`를 따로 JobQueue로 |
+| 다른 채널 사람 초대 | 지금은 보이는 사람만. 이름으로 초대하는 패킷을 추가 -> `HandleInvite`에서 이름으로 찾기 |
 
 파티는 DB에 저장하지 않는다. 서버를 다시 켜거나 끊겼다 들어오면 파티가 없다.
