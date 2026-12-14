@@ -7,6 +7,7 @@
 #include "DBBind.h"
 #include "Room.h"
 #include "RoomManager.h"
+#include "PartyQueue.h"
 #include "MoveSendPolicy.h"
 #include "GameData.h"
 #include "JwtVerifier.h"
@@ -294,7 +295,7 @@ int32 ParseMaxVisiblePlayers(int argc, char* argv[])
 }
 
 // GameServer.exe [--party-invite-expire-sec N]  (파티 초대 만료, 기본 30초. 테스트에서 기다리지 않으려고 짧게)
-//   안 주면 0 -> Room이 기본값을 그대로 둠
+//   안 주면 0 -> PartyQueue가 기본값을 그대로 둠
 uint64 ParsePartyInviteExpireSec(int argc, char* argv[])
 {
 	uint64 seconds = 0;
@@ -373,7 +374,6 @@ void CreateFieldChannels(int argc, char* argv[], const MoveSendPolicy* monsterSe
 		room->SetDropLifetime(ParseDropLifetimeSec(argc, argv));
 		room->SetMaxDrops(ParseMaxDrops(argc, argv));
 		room->SetMaxVisiblePlayers(ParseMaxVisiblePlayers(argc, argv));
-		room->SetPartyInviteExpire(ParsePartyInviteExpireSec(argc, argv));
 		ApplyLoadMonsterOptions(room, argc, argv);
 		ApplyLoadBossOption(room, argc, argv);
 		room->Start();
@@ -432,6 +432,8 @@ int main(int argc, char* argv[])
 	GDBRouter->Init(DB_CONNECTION_COUNT);	// DB 줄 수 = 연결 수 (줄마다 10초 [DB] 통계)
 	GSendRouter = MakeShared<SendRouter>();	// 틱 끝 송신(WSASend)을 Room 스레드 밖에서 (Room::FlushSends가 목록을 넘김)
 	GSendRouter->Init(SEND_QUEUE_COUNT);	// 줄마다 10초 [Send] 통계
+	GPartyQueue = MakeShared<PartyQueue>();	// 파티 (서버에 하나, 방과 따로)
+	GPartyQueue->SetInviteExpire(ParsePartyInviteExpireSec(argc, argv));
 	ApplyInventorySize(argc, argv);
 	CreateFieldChannels(argc, argv, monsterSendPolicy);
 

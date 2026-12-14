@@ -5,6 +5,7 @@
 #include "Player.h"
 #include "Room.h"
 #include "RoomManager.h"
+#include "PartyQueue.h"
 
 void GameSession::OnConnected()
 {
@@ -32,6 +33,9 @@ void GameSession::OnDisconnected()
 		if (room == nullptr)
 			room = GRoomManager->DefaultField();
 		room->DoAsync(&Room::Leave, player);
+
+		// 파티는 방과 따로: 방을 옮길 때가 아니라 끊길 때만 빠짐
+		GPartyQueue->DoAsync(&PartyQueue::Logout, player->GetObjectId());
 	}
 }
 

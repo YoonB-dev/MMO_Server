@@ -65,6 +65,8 @@ powershell -ExecutionPolicy Bypass -File .\Test\Run-Test.ps1 -All
 | `PartyKick` | 3명(A 파티장, B, C)이 되는 순간 셋 다 강퇴 요청 묶음(자기 자신, 없는 id, 마지막 파티원 C) -> A는 `SELF`, `TARGET_NOT_FOUND`, C 강퇴 성공(C에게 `KICKED` + `party=0`, A와 B는 `members=2`). B는 `NOT_LEADER` x3 |
 | `PartySetLeader` | 3명(A 파티장, B, C)이 되는 순간 A, B가 위임 요청 묶음(자기 자신, 없는 id, 마지막 파티원 C) -> A는 `SELF`, `TARGET_NOT_FOUND`, C에게 위임 성공(전원 `S_PARTY_INFO leader=C`, 순서 그대로). B는 `NOT_LEADER` x3 |
 | `Channel` | (서버 `--channels 2`) 사람이 적은 채널부터 입장(A 1, B 2, C 1, D 2), 몬스터는 채널마다 3마리. 다른 채널의 스폰 / 주변 채팅 / 전체 채팅은 안 오고, 채널 2의 요청은 채널 2에서 처리(B의 답장을 D가 받음). B, D가 나가면 다음 사람은 채널 2 |
+| `PartyChannels` | (서버 `--channels 2`) 채널 1의 A + C, 채널 2의 B + D가 각각 파티 -> 번호가 다름 (파티 줄은 서버에 하나). B가 끊기면 그 파티만 해체되고 A, C는 그대로 |
+| `PartyLevelUp` | (레벨업 필요 경험치 5, 몬스터 HP 400, 몬스터 공격 1로 덮어씀) 4명 파티 중 3명이 같은 몬스터를 처치 -> 처치자가 1 -> 3레벨, 파티원 전원이 새 레벨이 든 `S_PARTY_INFO`를 다시 받음 (`PARTY_LEVELS <id>:<레벨>`) |
 | `AuthFlow` | 아웃게임 서버: 가입(201 / 중복 409 / 형식 400) -> 로그인 실패 401(틀린 비밀번호와 없는 아이디가 같은 응답) -> 로그인(JWT claims iss/aud/sub, 15분) -> refresh 회전 -> 옛 refresh 재사용 시 401 + 계정 토큰 전부 폐기 -> logout 뒤 refresh 401 |
 
 ## 시나리오 추가
