@@ -280,3 +280,22 @@ message C_PARTY_SET_LEADER
 {
 	uint64 target_id = 1;	// 새 파티장이 될 파티원 object id
 }
+
+// ==================== 채널 / 방 옮기기 ====================
+// 클라 -> 서버: 다른 채널로 옮기기 (같은 필드의 다른 방)
+//   결과는 항상 S_CHANGE_ROOM으로
+message C_CHANGE_CHANNEL
+{
+	int32 channel = 1;	// 가고 싶은 채널 번호 (1부터)
+}
+
+// 서버 -> 클라(본인만): 방 옮기기 결과
+//   SUCCESS: 클라는 보이던 객체를 전부 지우고(옛 방의 S_DESPAWN은 안 옴) player로 내 위치를 맞춤. 새 방의 주변은 바로 뒤에 S_SPAWN으로 옴
+//            서버는 나를 멈춘 상태로 옮김 -> 이동 키를 누르고 있으면 C_MOVE_INPUT을 다시 보내야 함 (seq는 이어서)
+//   그 밖: 거절. 아무것도 안 바뀜
+message S_CHANGE_ROOM
+{
+	ChangeRoomResult result = 1;
+	int32 channel = 2;		// 지금 있는 채널 (거절이면 원래 채널)
+	ObjectInfo player = 3;	// SUCCESS일 때만: 내 위치, HP 등
+}

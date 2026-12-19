@@ -66,6 +66,8 @@ class Room : public JobQueue
 	// 채팅 제한
 	static constexpr int32	CHAT_MAX_CHARS = 100;		// 글자 수 (바이트 아님. 한글도 1글자)
 	static constexpr uint64	CHAT_COOLDOWN_TICKS = 10;	// 0.5초에 한 번
+	// 채널 바꾸기
+	static constexpr uint64	CHANGE_CHANNEL_COOLDOWN_TICKS = 5 * TICKS_PER_SECOND;	// 5초에 한 번 (입장 처리가 비싸서 계속 옮겨 다니지 못하게)
 
 	// 시야 후보 다른 플레이어 하나 (SelectVisiblePlayers). 포인터는 함수 안에서만 씀 (객체는 _players가 들고 있음)
 	struct ViewCandidate
@@ -111,14 +113,15 @@ public:
 	void	SetMaxDrops(int32 count);					// 바닥 드랍 상한 (Start 전에 main에서 한 번, 0 이하면 기본 500 그대로)
 	void	SetMaxVisiblePlayers(int32 count);			// 보이는 다른 플레이어 상한 (Start 전에 main에서 한 번, 0 이하면 기본 50 그대로)
 	void	Start();				// 첫 틱 예약 (main에서 한 번)
-	void	Enter(PlayerRef player);	// DB 줄이 부르는 입구: 다음 틱까지 여유가 있으면 바로, 아니면 입장 대기 목록에
-	void	Leave(PlayerRef player);	// 방에서 빼기 + 저장 요청 (저장할 값을 꺼내야 해서 id가 아니라 Player)
+	void	Enter(PlayerRef player);	// DB 줄(첫 입장)과 다른 방(MoveTo)이 부르는 입구: 다음 틱까지 여유가 있으면 바로, 아니면 입장 대기 목록에
+	void	Leave(PlayerRef player);	// 방에서 빼기 + 저장 요청 (저장할 값을 꺼내야 해서 id가 아니라 Player). 그 사이 다른 방으로 옮겨 갔으면 그 방에 넘김
 	void	HandleMoveInput(PlayerRef player, float dirX, float dirZ, uint32 buttons, uint32 seq);
 	void	HandleSkill(PlayerRef player, int32 skillId, uint64 targetId);
 	void	HandleChat(PlayerRef player, Protocol::ChatChannel channel, string message);	// C_CHAT
 	void	HandlePickup(PlayerRef player);															// C_PICKUP
 	void	HandleMoveItem(PlayerRef player, int32 from, int32 to);									// C_MOVE_ITEM
 	void	HandlePartyInvite(PlayerRef player, uint64 targetId);									// C_PARTY_INVITE: 보이는 사람인지만 확인 -> 파티 줄(PartyQueue)로
+	void	HandleChangeChannel(PlayerRef player, int32 channel);									// C_CHANGE_CHANNEL: 검사 -> 새 채널로 넘김 (MoveTo)
 
 	// 몬스터 AI가 쓰는 조회/알림 (Room JobQueue 안, 틱 도중에만 호출)
 	PlayerRef	FindPlayer(uint64 objectId);
@@ -198,6 +201,10 @@ private:
 	void	UpdateView(const PlayerRef& player, const Protocol::S_MOVE& tickMoves);	// 시야 다시 계산 -> S_DESPAWN, S_SPAWN, S_MOVE를 이 사람에게
 	void	ProcessEnter(PlayerRef player);									// 실제 입장: S_ENTER_GAME + EnterView + 바로 송신 + 입장 구간 기록
 	void	DrainPendingEnters();											// 틱 끝: 입장 대기 목록을 다음 틱 전(ENTER_DEADLINE_US)까지 처리
+	void	RemovePlayer(const PlayerRef& player);							// 방에서 빼기만: 나를 보던 사람에게 S_DESPAWN + _players, Grid에서 제거 (저장은 안 함)
+	void	MoveTo(const PlayerRef& player, const RoomRef& to);				// 다른 방으로 넘김: 이 방의 정리를 다 끝낸 뒤 SetRoom -> 새 방의 Enter (저장은 안 함)
+	void	CancelFlush(const PlayerRef& player);							// _pendingFlush에서 뺌 (쌓인 패킷은 세션에 남고 새 방이 보냄)
+	void	SendChangeRoom(const PlayerRef& player, Protocol::ChangeRoomResult result);	// S_CHANGE_ROOM을 본인에게 (거절은 옛 방, 성공은 새 방)
 	void	EnterView(const PlayerRef& player);								// 입장 즉시: 주변을 나에게, 나를 주변에게 (그 사람의 상한이 남았을 때)
 	void	SelectVisiblePlayers(Player& viewer, float x, float z);			// 보일 다른 플레이어를 _viewCandidates에 (상한이면 우선순위 순으로 자름)
 	float	ViewPriority(Player& viewer, Player& other, float distSq, bool wasVisible);	// 작을수록 먼저 보임 (확장: 파티원, 공격 대상 등)

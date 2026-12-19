@@ -144,3 +144,9 @@ bool Handle_C_PARTY_SET_LEADER(PacketSessionRef& session, Protocol::C_PARTY_SET_
 {
 	return DoAsyncInParty(session, &PartyQueue::HandleSetLeader, pkt.target_id());
 }
+
+bool Handle_C_CHANGE_CHANNEL(PacketSessionRef& session, Protocol::C_CHANGE_CHANNEL& pkt)
+{
+	// 지금 있는 방의 줄에서 검사하고 새 방으로 넘김
+	return DoAsyncInRoom(session, &Room::HandleChangeChannel, pkt.channel());
+}

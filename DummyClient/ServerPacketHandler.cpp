@@ -57,6 +57,61 @@ static void SendPartySetLeader(PacketSessionRef& session, uint64 targetId)
 	session->Send(ServerPacketHandler::MakeSendBuffer(pkt));
 }
 
+// 채널 옮기기 (Test/Scenarios/ChangeChannel.ps1, ChangeChannelCooldown.ps1,
+//   ChangeChannelDisconnect.ps1, PartyChangeChannel.ps1)
+static constexpr int32	CHANGE_CHANNEL_NOT_FOUND = 999;	// 없는 채널 번호
+static constexpr int32	CHANGE_CHANNEL_BURST = 100;		// --change-channel-quit: 옮기기 앞에 보내는 없는 채널 요청 수
+
+static void SendChangeChannel(PacketSessionRef& session, int32 channel)
+{
+	Protocol::C_CHANGE_CHANNEL pkt;
+	pkt.set_channel(channel);
+	session->Send(ServerPacketHandler::MakeSendBuffer(pkt));
+}
+
+// --change-channel-quit: 없는 채널 요청 100개 + 진짜 채널 요청 1개를 보내고 바로 끊음
+//   100개: 방의 줄이 비어 있으면 요청이 바로 처리돼서, 옮기기와 퇴장이 줄에 같이 서는 일이 없음 -> 줄을 길게 만듦
+//   버퍼 하나에 이어 붙임: 따로 Send하면 첫 패킷만 바로 나가고 나머지는 그 전송이 끝나길 기다림 -> Disconnect가 버림
+static void ChangeChannelAndQuit(PacketSessionRef& session)
+{
+	vector<BYTE> bytes;
+	for (int32 i = 0; i <= CHANGE_CHANNEL_BURST; i++)
+	{
+		Protocol::C_CHANGE_CHANNEL pkt;
+		pkt.set_channel(i < CHANGE_CHANNEL_BURST ? CHANGE_CHANNEL_NOT_FOUND : GChangeChannel);
+		SendBufferRef packet = ServerPacketHandler::MakeSendBuffer(pkt);
+		bytes.insert(bytes.end(), packet->Buffer(), packet->Buffer() + packet->WriteSize());
+	}
+
+	const uint32 size = static_cast<uint32>(bytes.size());
+	SendBufferRef sendBuffer = GSendBufferManager->Open(size);
+	::memcpy(sendBuffer->Buffer(), bytes.data(), size);
+	sendBuffer->Close(size);
+	session->Send(sendBuffer);
+	session->Disconnect(L"change channel quit");
+}
+
+// 한 번만: 없는 채널(NOT_FOUND) -> 진짜 채널(SUCCESS). 같은 세션에서 보낸 순서대로 그 방의 줄에 들어감
+static void StartChangeChannel(PacketSessionRef& session)
+{
+	shared_ptr<ServerSession> me = static_pointer_cast<ServerSession>(session);
+	if (me->changeChannelSent)
+		return;
+	me->changeChannelSent = true;
+	if (GChangeChannelQuit)
+		return ChangeChannelAndQuit(session);
+	SendChangeChannel(session, CHANGE_CHANNEL_NOT_FOUND);
+	SendChangeChannel(session, GChangeChannel);
+}
+
+// --change-channel-return: S_PING(1초)마다 불림. 다른 채널에 있으면 처음 채널로 돌아가기 요청 (돌아가면 멈춤)
+static void TryReturnChannel(PacketSessionRef& session)
+{
+	shared_ptr<ServerSession> me = static_pointer_cast<ServerSession>(session);
+	if (me->homeChannel != 0 && me->channel != me->homeChannel)
+		SendChangeChannel(session, me->homeChannel);
+}
+
 // S_SPAWN에서 처음 본 다른 플레이어를 줄에 세움. --party-reject-test는 첫 사람으로 거절 묶음을 바로 보냄
 //   묶음 4개는 같은 세션에서 차례로 Room 줄 -> 파티 줄에 들어가서 순서가 그대로 지켜짐:
 //   자기 자신(SELF) -> 없는 id(TARGET_NOT_FOUND) -> X(INVITE_SENT, 쿨타임 시작) -> 바로 X 또(COOLDOWN: 쿨타임 검사가 "상대 바쁨"보다 먼저)
@@ -166,6 +221,8 @@ bool Handle_S_PING(PacketSessionRef& session, Protocol::S_PING& pkt)
 	}
 	if (GPartyInvite)
 		TryPartyInvite(session);
+	if (GChangeChannelReturn)
+		TryReturnChannel(session);
 	return true;
 }
 
@@ -427,6 +484,8 @@ bool Handle_S_ENTER_GAME(PacketSessionRef& session, Protocol::S_ENTER_GAME& pkt)
 		PickBotTarget(session);
 	if (GChatTest)
 		SendChatTestBurst(session);
+	if (GChangeChannel > 0 && GChangeChannelAtParty == 0)
+		StartChangeChannel(session);
 	return true;
 }
 
@@ -1020,6 +1079,33 @@ bool Handle_S_PARTY_INFO(PacketSessionRef& session, Protocol::S_PARTY_INFO& pkt)
 		SendPartySetLeader(session, PARTY_NOT_FOUND_ID);
 		SendPartySetLeader(session, lastId);
 		Log(ClientIdOf(session), "C_PARTY_SET_LEADER sent x3 last=" + to_string(lastId));
+	}
+
+	// --change-channel-at-party M: 파티가 M명 이상이 되면 한 번 채널을 옮김 (방을 옮겨도 파티가 남는지 확인용)
+	if (GChangeChannel > 0 && GChangeChannelAtParty > 0 && pkt.members_size() >= GChangeChannelAtParty)
+		StartChangeChannel(session);
+	return true;
+}
+
+// 방 옮기기 결과: S_PARTY_RESULT처럼 이름으로 찍음 (result=CHANGE_ROOM_RESULT_SUCCESS)
+//   성공하면 옛 방의 몬스터를 잊고 내 위치를 맞춤 -> 같은 채널로 한 번 더 요청 (SAME이 와야 함 = 새 방이 내 요청을 처리함)
+bool Handle_S_CHANGE_ROOM(PacketSessionRef& session, Protocol::S_CHANGE_ROOM& pkt)
+{
+	ostringstream line;
+	line << "S_CHANGE_ROOM result=" << Protocol::ChangeRoomResult_Name(pkt.result()) << " channel=" << pkt.channel();
+	Log(ClientIdOf(session), line.str());
+
+	shared_ptr<ServerSession> me = static_pointer_cast<ServerSession>(session);
+	me->channel = pkt.channel();
+	if (pkt.result() == Protocol::CHANGE_ROOM_RESULT_NOT_FOUND)
+		me->homeChannel = pkt.channel();	// 맨 처음 보낸 없는 채널의 답 = 아직 처음 채널
+
+	if (pkt.result() == Protocol::CHANGE_ROOM_RESULT_SUCCESS)
+	{
+		me->monsterIds.clear();
+		me->myX = pkt.player().move_info().pos_info().x();
+		me->myZ = pkt.player().move_info().pos_info().z();
+		SendChangeChannel(session, pkt.channel());
 	}
 	return true;
 }

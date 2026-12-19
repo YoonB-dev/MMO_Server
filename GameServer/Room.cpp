@@ -819,11 +819,16 @@ void Room::ProcessEnter(PlayerRef player)
 
 	const int64 startUs = NowUs();	// 입장 구간: DB 줄이 넘긴 뒤 이 줄에서 기다린 시간 + 이 함수의 처리 시간
 
+	const bool firstEnter = (player->entered == false);	// 첫 입장(DB 줄이 넘김)인지, 다른 방에서 옮겨 온 건지(MoveTo)
+	player->entered = true;
+	player->OnEnterRoom(_tick);	// 들고 온 쿨타임을 이 방의 틱으로
+
 	const uint64 myId = player->GetObjectId();
 	_players[myId] = player;
 	_grid.Add(player);
 
-	// 1. 나에게: 내 캐릭터 정보
+	// 1. 나에게: 첫 입장이면 내 캐릭터 정보 전부, 옮겨 온 거면 방이 바뀌었다는 것만 (인벤토리 등은 클라가 이미 들고 있음)
+	if (firstEnter)
 	{
 		Protocol::S_ENTER_GAME pkt;
 		pkt.set_success(true);
@@ -845,6 +850,10 @@ void Room::ProcessEnter(PlayerRef player)
 		}
 		SendTo(player, ClientPacketHandler::MakeSendBuffer(pkt));
 	}
+	else
+	{
+		SendChangeRoom(player, Protocol::CHANGE_ROOM_RESULT_SUCCESS);
+	}
 	_enterStats.enterPkt.Add(NowUs() - startUs);	// Enter 비용 ①
 
 	// 2. 시야: 주변을 나에게, 나를 주변에게 (방 전체가 아니라 들어오는 반경 안만). 안에서 ②~⑤를 잼
@@ -859,6 +868,9 @@ void Room::ProcessEnter(PlayerRef player)
 	session->FlushSend();
 	_enterStats.flush.Add(NowUs() - doneUs);	// Enter 비용 ⑥ (run에는 안 들어감 -> run은 기준선과 같은 범위)
 
+	if (firstEnter == false)
+		return;		// 아래는 접속에 걸린 시간 통계 (C_ENTER_GAME을 받은 때부터) -> 옮겨 온 사람은 안 셈
+
 	// 입장 구간 기록 (송신 대기는 이제 0. 같은 줄 모양을 유지해서 기준선과 바로 비교)
 	_enterStats.db.Add(session->enterLoadedUs - session->enterRecvUs);
 	_enterStats.roomWait.Add(startUs - session->enterLoadedUs);
@@ -867,25 +879,42 @@ void Room::ProcessEnter(PlayerRef player)
 	_enterStats.total.Add(doneUs - session->enterRecvUs);
 }
 
-void Room::Leave(PlayerRef player)
+// 방에서 빼기만 (저장, 채널 인원은 부르는 쪽에서). 방에 없는 플레이어면 아무것도 안 함
+void Room::RemovePlayer(const PlayerRef& player)
 {
 	const uint64 id = player->GetObjectId();
-	if (_players.erase(id) > 0)
-	{
-		// 나를 보던 사람에게만 S_DESPAWN + 그 사람의 시야 목록에서 나를 지움
-		Protocol::S_DESPAWN pkt;
-		pkt.add_object_ids(id);
-		SendBufferRef sendBuffer = ClientPacketHandler::MakeSendBuffer(pkt);
-		ForEachViewer(*player, [&](const PlayerRef& viewer)
-			{
-				if (viewer == player)
-					return;		// 나가는 본인은 제외
-				viewer->EraseVisible(id);
-				SendTo(viewer, sendBuffer);
-			});
+	if (_players.erase(id) == 0)
+		return;
 
-		_grid.Remove(player);	// ForEachViewer가 끝난 뒤에 (도는 중에 칸 목록을 바꾸면 안 됨)
+	// 나를 보던 사람에게만 S_DESPAWN + 그 사람의 시야 목록에서 나를 지움
+	Protocol::S_DESPAWN pkt;
+	pkt.add_object_ids(id);
+	SendBufferRef sendBuffer = ClientPacketHandler::MakeSendBuffer(pkt);
+	ForEachViewer(*player, [&](const PlayerRef& viewer)
+		{
+			if (viewer == player)
+				return;		// 나가는 본인은 제외
+			viewer->EraseVisible(id);
+			SendTo(viewer, sendBuffer);
+		});
+
+	_grid.Remove(player);	// ForEachViewer가 끝난 뒤에 (도는 중에 칸 목록을 바꾸면 안 됨)
+}
+
+void Room::Leave(PlayerRef player)
+{
+	// 퇴장이 줄에서 기다리는 사이 다른 방으로 옮겨 갔으면(MoveTo), 그 방에 넘기고 여기서는 손대지 않음
+	//   안 넘기면 이 채널 인원을 두 번 빼고(HandleChangeChannel에서 이미 뺌) 새 채널 인원은 안 빠짐 + 두 방이 player를 같이 만짐
+	//   새 방의 줄은 [Enter] -> [Leave] 순서: Enter는 끊긴 세션이라 건너뛰고, Leave가 저장과 인원 빼기를 한 번만 함
+	RoomRef room = player->GetRoom();
+	if (room != nullptr && room.get() != this)
+	{
+		LogLine() << "[Room] leave forwarded: player " << player->GetObjectId() << ", channel " << _channel << " -> " << room->GetChannel();
+		room->DoAsync(&Room::Leave, player);
+		return;
 	}
+
+	RemovePlayer(player);
 
 	// 방에 없었어도(Enter보다 Leave가 먼저 온 경우) 저장 + 접속 목록 정리는 반드시
 	//   안 보내면 DB 줄의 접속 목록에 계속 남아서 그 계정이 다시 못 들어옴
@@ -894,6 +923,66 @@ void Room::Leave(PlayerRef player)
 
 	// 채널 인원에서 뺌 (Leave는 배정된 플레이어마다 꼭 한 번 -> 배정 한 번에 빼기 한 번)
 	GRoomManager->ReleaseField(_channel);
+}
+
+// C_CHANGE_CHANNEL: 옮겨도 되는지 검사하고 새 채널로 넘김 (거절이면 이유를 본인에게)
+void Room::HandleChangeChannel(PlayerRef player, int32 channel)
+{
+	if (_players.count(player->GetObjectId()) == 0)
+		return;		// 줄에서 기다리는 사이 나감
+	if (channel == _channel)
+		return SendChangeRoom(player, Protocol::CHANGE_ROOM_RESULT_SAME);
+	if (player->IsDead())
+		return SendChangeRoom(player, Protocol::CHANGE_ROOM_RESULT_DEAD);	// 부활 예약(DoTimer)이 이 방에 걸려 있음 -> 옮기면 못 살아남
+	if (_tick < player->changeChannelReadyTick)
+		return SendChangeRoom(player, Protocol::CHANGE_ROOM_RESULT_COOLDOWN);
+
+	// 맨 마지막 검사: 성공하면 새 채널 인원이 이미 +1이라, 이 뒤로는 거절하지 않음
+	RoomRef to = GRoomManager->JoinField(channel);
+	if (to == nullptr)
+		return SendChangeRoom(player, Protocol::CHANGE_ROOM_RESULT_NOT_FOUND);
+
+	player->changeChannelReadyTick = _tick + CHANGE_CHANNEL_COOLDOWN_TICKS;	// MoveTo 전에: 다른 쿨타임과 같이 새 방으로 넘어감. 거절되면 안 씀
+	MoveTo(player, to);
+	GRoomManager->ReleaseField(_channel);	// 옛 채널 인원 -1
+}
+
+// 이 방에서 빼서 다른 방으로 넘김 (저장은 안 함). 채널 인원은 부르는 쪽에서
+//   순서: 이 방의 정리를 전부 끝낸 뒤 SetRoom -> 그 뒤로 이 방은 player의 상태를 만지지 않음 (두 방이 동시에 만지는 순간이 없음)
+//   옮기는 동안에는 어느 방의 _players에도 없지만, Enter 일감이 PlayerRef를 복사해 들고 있어서 객체는 안 사라짐
+void Room::MoveTo(const PlayerRef& player, const RoomRef& to)
+{
+	RemovePlayer(player);
+	CancelFlush(player);
+	player->OnLeaveRoom(_tick);
+	player->SetRoom(to);	// 여기부터 패킷과 끊김 처리는 새 방의 줄로
+	to->DoAsync(&Room::Enter, player);
+}
+
+// 이 방의 "틱 끝에 보낼 세션" 목록에서 뺌
+//   flushPending은 한 방만 만진다는 전제라, 그대로 두면 옮긴 뒤에 두 방이 같이 만짐
+//   이미 PushSend한 패킷은 세션 큐에 그대로 있고, 새 방의 ProcessEnter가 FlushSend할 때 순서대로 먼저 나감
+void Room::CancelFlush(const PlayerRef& player)
+{
+	GameSessionRef session = player->GetSession();
+	if (session == nullptr || session->flushPending == false)
+		return;
+
+	session->flushPending = false;
+	auto it = std::find(_pendingFlush.begin(), _pendingFlush.end(), session);
+	if (it != _pendingFlush.end())
+		_pendingFlush.erase(it);
+}
+
+// 방 옮기기 결과를 본인에게. 거절은 옛 방이, 성공은 새 방이 보냄 -> 어느 쪽이든 _channel = 지금 있는 채널
+void Room::SendChangeRoom(const PlayerRef& player, Protocol::ChangeRoomResult result)
+{
+	Protocol::S_CHANGE_ROOM pkt;
+	pkt.set_result(result);
+	pkt.set_channel(_channel);
+	if (result == Protocol::CHANGE_ROOM_RESULT_SUCCESS)
+		*pkt.mutable_player() = player->GetObjectInfo();
+	SendTo(player, ClientPacketHandler::MakeSendBuffer(pkt));
 }
 
 void Room::SetSaveInterval(uint64 seconds)
