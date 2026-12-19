@@ -35,3 +35,32 @@ enum ChatChannel
 	CHAT_CHANNEL_NEARBY = 0;	// 주변: 나를 볼 수 있는 사람 (시야 35m, 나 포함)
 	CHAT_CHANNEL_ROOM = 1;		// 방 전체
 }
+
+// 파티 요청 결과 / 알림 (S_PARTY_RESULT.result)
+enum PartyResult
+{
+	PARTY_RESULT_NONE = 0;
+	PARTY_RESULT_INVITE_SENT = 1;		// (초대한 사람) 초대를 보냈음
+	PARTY_RESULT_TARGET_NOT_FOUND = 2;	// 없는 사람 / 내 시야에 없는 사람 (끊긴 사람과 같은 응답)
+	PARTY_RESULT_SELF = 3;				// 자기 자신
+	PARTY_RESULT_TARGET_IN_PARTY = 4;	// 상대가 이미 파티 중
+	PARTY_RESULT_TARGET_BUSY = 5;		// 상대가 다른 초대에 답하는 중
+	PARTY_RESULT_NOT_LEADER = 6;		// 파티장이 아니라서 초대 / 강퇴 / 위임 못 함
+	PARTY_RESULT_PARTY_FULL = 7;		// 최대 인원
+	PARTY_RESULT_DECLINED = 8;			// (초대한 사람) 상대가 거절
+	PARTY_RESULT_EXPIRED = 9;			// (둘 다) 시간 초과
+	PARTY_RESULT_CANCELED = 10;			// (둘 다) 상대가 나가서 초대가 없어짐
+	PARTY_RESULT_COOLDOWN = 11;			// 초대 연타
+	PARTY_RESULT_KICKED = 12;			// (강퇴당한 사람) 파티장이 내보냄. other = 파티장
+}
+
+// 방 옮기기 결과 (S_CHANGE_ROOM.result)
+enum ChangeRoomResult
+{
+	CHANGE_ROOM_RESULT_NONE = 0;
+	CHANGE_ROOM_RESULT_SUCCESS = 1;
+	CHANGE_ROOM_RESULT_NOT_FOUND = 2;	// 없는 채널
+	CHANGE_ROOM_RESULT_SAME = 3;		// 이미 그 채널에 있음
+	CHANGE_ROOM_RESULT_DEAD = 4;		// 죽은 동안은 못 옮김 (부활 예약이 옛 방에 걸려 있음)
+	CHANGE_ROOM_RESULT_COOLDOWN = 5;	// 채널을 바꾼 지 5초가 안 됨
+}

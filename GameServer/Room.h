@@ -10,7 +10,8 @@ class MoveSendPolicy;
 struct MonsterSpawnData;
 struct SkillData;
 
-// 게임 월드(전역 방 하나). 입장/퇴장/이동/전투는 전부 DoAsync로 이 JobQueue에 넣어서 한 줄로 처리한다 (흐름은 Room.cpp 맨 위)
+// 게임 월드 하나 (지금은 필드 채널. 목록은 RoomManager). 플레이어는 Player::GetRoom으로 자기 방을 앎
+//   입장/퇴장/이동/전투는 전부 DoAsync로 이 JobQueue에 넣어서 한 줄로 처리한다 (흐름은 Room.cpp 맨 위)
 class Room : public JobQueue
 {
 	enum : uint64
@@ -65,6 +66,8 @@ class Room : public JobQueue
 	// 채팅 제한
 	static constexpr int32	CHAT_MAX_CHARS = 100;		// 글자 수 (바이트 아님. 한글도 1글자)
 	static constexpr uint64	CHAT_COOLDOWN_TICKS = 10;	// 0.5초에 한 번
+	// 채널 바꾸기
+	static constexpr uint64	CHANGE_CHANNEL_COOLDOWN_TICKS = 5 * TICKS_PER_SECOND;	// 5초에 한 번 (입장 처리가 비싸서 계속 옮겨 다니지 못하게)
 
 	// 시야 후보 다른 플레이어 하나 (SelectVisiblePlayers). 포인터는 함수 안에서만 씀 (객체는 _players가 들고 있음)
 	struct ViewCandidate
@@ -98,6 +101,10 @@ class Room : public JobQueue
 	};
 
 public:
+	// explicit: Room(1)처럼 직접 쓸 때만 만들어짐 (int가 몰래 Room으로 바뀌지 않게)
+	explicit Room(int32 channel) : _channel(channel) {}
+	int32	GetChannel() const { return _channel; }	// 생성 뒤 안 바뀜 -> 어느 스레드에서 읽어도 안전
+
 	void	SetMonsterSendPolicy(const MoveSendPolicy* policy);	// Start 전에 main에서 한 번
 	void	SetSaveInterval(uint64 seconds);	// 주기 저장 간격 (Start 전에 main에서 한 번, 기본 60초)
 	void	SetLoadMonsters(int32 count, float area);	// 부하 테스트용 몬스터 추가 (Start 전에 main에서 한 번, 기본 0마리)
@@ -106,13 +113,15 @@ public:
 	void	SetMaxDrops(int32 count);					// 바닥 드랍 상한 (Start 전에 main에서 한 번, 0 이하면 기본 500 그대로)
 	void	SetMaxVisiblePlayers(int32 count);			// 보이는 다른 플레이어 상한 (Start 전에 main에서 한 번, 0 이하면 기본 50 그대로)
 	void	Start();				// 첫 틱 예약 (main에서 한 번)
-	void	Enter(PlayerRef player);	// DB 줄이 부르는 입구: 다음 틱까지 여유가 있으면 바로, 아니면 입장 대기 목록에
-	void	Leave(PlayerRef player);	// 방에서 빼기 + 저장 요청 (저장할 값을 꺼내야 해서 id가 아니라 Player)
+	void	Enter(PlayerRef player);	// DB 줄(첫 입장)과 다른 방(MoveTo)이 부르는 입구: 다음 틱까지 여유가 있으면 바로, 아니면 입장 대기 목록에
+	void	Leave(PlayerRef player);	// 방에서 빼기 + 저장 요청 (저장할 값을 꺼내야 해서 id가 아니라 Player). 그 사이 다른 방으로 옮겨 갔으면 그 방에 넘김
 	void	HandleMoveInput(PlayerRef player, float dirX, float dirZ, uint32 buttons, uint32 seq);
 	void	HandleSkill(PlayerRef player, int32 skillId, uint64 targetId);
 	void	HandleChat(PlayerRef player, Protocol::ChatChannel channel, string message);	// C_CHAT
 	void	HandlePickup(PlayerRef player);															// C_PICKUP
 	void	HandleMoveItem(PlayerRef player, int32 from, int32 to);									// C_MOVE_ITEM
+	void	HandlePartyInvite(PlayerRef player, uint64 targetId);									// C_PARTY_INVITE: 보이는 사람인지만 확인 -> 파티 줄(PartyQueue)로
+	void	HandleChangeChannel(PlayerRef player, int32 channel);									// C_CHANGE_CHANNEL: 검사 -> 새 채널로 넘김 (MoveTo)
 
 	// 몬스터 AI가 쓰는 조회/알림 (Room JobQueue 안, 틱 도중에만 호출)
 	PlayerRef	FindPlayer(uint64 objectId);
@@ -155,10 +164,28 @@ private:
 		uint64	waitUs = 0;		// 락 대기
 		uint64	writeUs = 0;	// cout 출력 + flush
 	};
+	// views 조각 안을 둘로 나눈 시간 (한 틱 동안 모든 플레이어 합 + 한 명에서 가장 오래 걸린 값)
+	//   재접속 순간 views가 28~72ms인데 Room 스레드는 그중 14~48%만 돎 -> 어느 쪽에서 기다리는지 가름
+	//   한 명의 max가 크면 "한 번 크게 막힘", 합만 고르게 늘면 "여기저기서 조금씩 잠듦"
+	struct ViewCost
+	{
+		int64	selectUs = 0;		// 보일 것 고르기 + 패킷 항목 넣기 (protobuf add_* = 메모리 할당)
+		int64	selectMaxUs = 0;
+		int64	sendUs = 0;			// MakeSendBuffer(직렬화 + 송신 버퍼) + SendTo(세션 큐에 넣기)
+		int64	sendMaxUs = 0;
+
+		void Add(int64 select, int64 send)
+		{
+			selectUs += select;
+			selectMaxUs = (std::max)(selectMaxUs, select);
+			sendUs += send;
+			sendMaxUs = (std::max)(sendMaxUs, send);
+		}
+	};
 	//   tickCycles / flushCycles: 틱 전체 / 송신 동안 이 스레드가 CPU에서 돈 사이클, flush: 송신을 세션별로 잰 결과
-	//   partLog: 조각마다 로그 출력 (줄 수, 락 대기, 출력 시간)
+	//   partLog: 조각마다 로그 출력 (줄 수, 락 대기, 출력 시간), viewCycles: views 조각 동안 돈 사이클 (_viewCost와 같이 저장)
 	void	RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&partLockUs)[7], int64 cpuUs, uint32 cpuStart, uint32 cpuEnd, uint64 viewChanges,
-				uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7]);
+				uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7], uint64 viewCycles);
 	void	ResetInputCounts();
 	void	UpdatePlayerStats();					// 1초마다 스탯 갱신 (자연 회복)
 	void	SaveAllPlayers();						// 주기 저장: 전원 값을 복사해서 DB 줄로
@@ -174,6 +201,10 @@ private:
 	void	UpdateView(const PlayerRef& player, const Protocol::S_MOVE& tickMoves);	// 시야 다시 계산 -> S_DESPAWN, S_SPAWN, S_MOVE를 이 사람에게
 	void	ProcessEnter(PlayerRef player);									// 실제 입장: S_ENTER_GAME + EnterView + 바로 송신 + 입장 구간 기록
 	void	DrainPendingEnters();											// 틱 끝: 입장 대기 목록을 다음 틱 전(ENTER_DEADLINE_US)까지 처리
+	void	RemovePlayer(const PlayerRef& player);							// 방에서 빼기만: 나를 보던 사람에게 S_DESPAWN + _players, Grid에서 제거 (저장은 안 함)
+	void	MoveTo(const PlayerRef& player, const RoomRef& to);				// 다른 방으로 넘김: 이 방의 정리를 다 끝낸 뒤 SetRoom -> 새 방의 Enter (저장은 안 함)
+	void	CancelFlush(const PlayerRef& player);							// _pendingFlush에서 뺌 (쌓인 패킷은 세션에 남고 새 방이 보냄)
+	void	SendChangeRoom(const PlayerRef& player, Protocol::ChangeRoomResult result);	// S_CHANGE_ROOM을 본인에게 (거절은 옛 방, 성공은 새 방)
 	void	EnterView(const PlayerRef& player);								// 입장 즉시: 주변을 나에게, 나를 주변에게 (그 사람의 상한이 남았을 때)
 	void	SelectVisiblePlayers(Player& viewer, float x, float z);			// 보일 다른 플레이어를 _viewCandidates에 (상한이면 우선순위 순으로 자름)
 	float	ViewPriority(Player& viewer, Player& other, float distSq, bool wasVisible);	// 작을수록 먼저 보임 (확장: 파티원, 공격 대상 등)
@@ -188,6 +219,7 @@ private:
 	void	FlushSends(FlushStats& out);						// 틱 맨 끝: 목록을 송신 줄로 넘김 (WSASend는 SendQueue에서) + 넘긴 수를 out에
 
 private:
+	const int32	_channel;	// 채널 번호 (1부터)
 	xunordered_map<uint64, PlayerRef>	_players;	// JobQueue 안에서만 접근 -> 락 없음
 	xunordered_map<uint64, MonsterRef>	_monsters;	// 위와 같음 (Start에서 채움)
 	xmap<uint64, DropRef>				_drops;		// 바닥 드랍. 정렬된 map: id 순 = 만든 순서 (id가 계속 커짐) -> begin()이 가장 오래된 드랍
@@ -279,12 +311,16 @@ private:
 		uint64	flushCycles = 0;					// 그중 송신(FlushSends) 동안
 		FlushStats	flush;							// 송신을 세션별로 잰 결과
 		LogCost	partLog[TICK_PART_COUNT];			// 조각마다 로그 출력
+		SYSTEMTIME	at = {};						// 틱이 끝난 시각 (Run-Load의 process.csv time 열과 맞춰 봄)
+		ViewCost	view;							// views 조각 안: select / send
+		uint64	viewCycles = 0;						// views 조각 동안 이 스레드가 CPU에서 돈 사이클
 	};
 	double	_cyclesPerUs = 0;		// 쉬지 않고 돌 때 1µs에 몇 사이클 (Start에서 한 번 잼). 사이클 / (시간 x 이 값) = CPU를 쓴 비율
 
 	// 10초(200틱) 통계 -> LogStats에서 출력 후 0으로
 	TickStats	_tickStats;
 	SlowTick	_slowTick;
+	ViewCost	_viewCost;				// 이번 틱의 views 조각 안 (Tick이 UpdateViews 전에 0으로, UpdateView가 한 명씩 더함)
 	EnterStats	_enterStats;			// ProcessEnter가 다섯 조각 모두 기록 (입장 응답을 바로 보내서 sendWait는 0, roomWait에 대기 목록 시간 포함)
 	uint64	_enterDeferred = 0;		// 대기 목록으로 간 입장 수
 	uint64	_enterQueueMax = 0;		// 대기 목록이 가장 길었을 때
@@ -302,5 +338,3 @@ private:
 	SkillRejectStats	_skillRejects;	// 스킬 요청 거절 이유별 횟수
 	TargetFailStats		_skillMisses;	// 빗나감 이유별 횟수 (S_SKILL target 0으로 나간 것)
 };
-
-extern RoomRef GRoom;

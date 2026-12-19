@@ -80,3 +80,11 @@ message MoveEntry
 	MoveInfo move_info = 2;
 	uint32 ack_seq = 3;		// 이 플레이어 입력 중 서버가 마지막으로 적용한 번호
 }
+
+// 파티원 한 명 (S_PARTY_INFO.members)
+message PartyMember
+{
+	uint64 object_id = 1;
+	string name = 2;	// 닉네임 (UTF-8). 시야 밖 파티원도 파티 창에 이름이 보이게
+	int32 level = 3;
+}

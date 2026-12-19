@@ -5,8 +5,10 @@
 #include "GameSession.h"
 #include "Player.h"
 #include "Room.h"
+#include "RoomManager.h"
+#include "PartyQueue.h"
 
-// main에서 생성 (GRoom과 같은 이유: 전역 변수 초기화 시점에는 ServerCore의 GMemory가 아직 없을 수 있음)
+// main에서 생성 (GRoomManager와 같은 이유: 전역 변수 초기화 시점에는 ServerCore의 GMemory가 아직 없을 수 있음)
 shared_ptr<DBRouter> GDBRouter;
 
 // 흐름 (같은 계정 기준, 전부 그 계정의 줄 하나에서 순서대로)
@@ -187,15 +189,27 @@ void DBQueue::LoadCharacter(GameSessionRef session, int64 accountId, int64 chara
 	}
 
 	PlayerRef player = MakeShared<Player>(session, data);
+	RoomRef room = GRoomManager->AssignField();		// 첫 방 = 사람이 가장 적은 채널
+	player->SetRoom(room);		// SetPlayer보다 먼저: 성공한 직후 끊기면 OnDisconnected가 이 방으로 Leave를 보내야 함
+	// 파티 줄에 접속을 알림 (이름, 레벨은 복사해서 넘김). 이것도 SetPlayer보다 먼저
+	//   나중에 넣으면, 성공한 직후 끊겼을 때 OnDisconnected의 Logout이 Login보다 먼저 줄에 들어가서 나간 사람이 목록에 남음
+	const uint64 playerId = player->GetObjectId();
+	GPartyQueue->DoAsync(&PartyQueue::Login, playerId, player->GetObjectInfo().name(), player->GetLevel(), session);
 	if (session->SetPlayer(player) == false)
-		return;		// 불러오는 사이 끊김 -> 입장시키지 않음
+	{
+		// 불러오는 사이 끊김 -> 입장시키지 않음. OnDisconnected가 이 플레이어를 모르므로 (Leave, Logout이 안 옴) 여기서 되돌림
+		GRoomManager->ReleaseField(room->GetChannel());
+		GPartyQueue->DoAsync(&PartyQueue::Logout, playerId);
+		return;
+	}
 
 	// SetPlayer 성공 = 이 세션이 끊기면 반드시 Room::Leave -> LeaveCharacter가 와서 목록에서 빠짐
 	_online[accountId] = session;
 
-	LogLine() << "[DB] loaded character: account " << accountId << ", character " << characterId;	// 닉네임은 안 찍음 (콘솔 한글)
+	LogLine() << "[DB] loaded character: account " << accountId << ", character " << characterId
+		<< ", player " << playerId << ", channel " << room->GetChannel();	// 닉네임은 안 찍음 (콘솔 한글)
 	session->enterLoadedUs = NowUs();		// 입장 구간: 여기까지가 db, 여기부터 Room 줄 대기 (DoAsync 전에 써야 Room 줄이 이 값을 봄)
-	GRoom->DoAsync(&Room::Enter, player);	// 입장 처리는 Room 줄에서 (세션이 아직 연결돼 있는지 한 번 더 봄)
+	room->DoAsync(&Room::Enter, player);	// 입장 처리는 Room 줄에서 (세션이 아직 연결돼 있는지 한 번 더 봄)
 }
 
 // 나감: 저장하지 않고 쌓기만. 저장 일(FlushLeaves)이 아직 줄에 없으면 지금 줄 맨 뒤에 하나

@@ -8,6 +8,8 @@
 #include "GameData.h"
 #include "DBQueue.h"
 #include "SendQueue.h"
+#include "RoomManager.h"
+#include "PartyQueue.h"
 #include "Drop.h"
 #include <cmath>
 #include <limits>
@@ -15,9 +17,9 @@
 #include <chrono>
 #include <random>
 
-// Room: 게임 월드 하나 (전역 GRoom). JobQueue라서 이 객체의 함수는 한 번에 한 스레드만 실행함
+// Room: 게임 월드 하나 (지금은 필드 채널, 채널마다 하나. 목록과 배정은 RoomManager). JobQueue라서 이 객체의 함수는 한 번에 한 스레드만 실행함
 //   -> _players, _monsters와 플레이어/몬스터 상태는 Room 안에서만 만지고 락이 없음
-//   패킷 핸들러(IOCP 워커)는 직접 만지지 않고 DoAsync로 일을 넘김
+//   패킷 핸들러(IOCP 워커)는 직접 만지지 않고 그 플레이어의 방(Player::GetRoom)에 DoAsync로 일을 넘김
 //
 // 틱 (50ms마다 DoTimer로 다음 틱 예약)
 //   1초마다   ResetInputCounts, UpdatePlayerStats (자연 회복)
@@ -45,9 +47,9 @@
 //   몬스터 공격은 AI가 정함 (Monster::UpdateChase -> StartAttack: BroadcastSkill로 예고 -> UpdateAttack: 판정 -> HitPlayer)
 //   플레이어 HP 0 -> KillPlayer (시체로 남음, S_DIE) -> 5초 뒤 RevivePlayer (시작 위치, S_REVIVE)
 //   -> HitMonster: HP 0이면 KillMonster (S_DIE, 보상, 리스폰 예약), 아니면 Monster::OnDamaged (어그로)
-
-// main에서 생성 (전역 변수 초기화 시점에는 ServerCore의 GMemory가 아직 없을 수 있음)
-RoomRef GRoom;
+//
+// 파티는 방이 아니라 파티 줄(PartyQueue)에서 처리 -> 방을 옮겨도 파티가 유지됨
+//   방이 하는 일은 둘: 초대할 때 보이는 사람인지 확인(HandlePartyInvite), 레벨업 알림(GiveExp)
 
 void Room::SetMonsterSendPolicy(const MoveSendPolicy* policy)
 {
@@ -190,7 +192,7 @@ static double MeasureCyclesPerUs()
 }
 
 void Room::RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&partLockUs)[7], int64 cpuUs, uint32 cpuStart, uint32 cpuEnd, uint64 viewChanges,
-	uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7])
+	uint64 tickCycles, uint64 flushCycles, const FlushStats& flush, const LogCost (&partLog)[7], uint64 viewCycles)
 {
 	for (int32 i = 0; i < TICK_PART_COUNT; i++)
 	{
@@ -219,6 +221,11 @@ void Room::RecordTickCost(int64 workUs, const int64 (&partUs)[7], const int64 (&
 	_slowTick.tickCycles = tickCycles;
 	_slowTick.flushCycles = flushCycles;
 	_slowTick.flush = flush;
+	_slowTick.view = _viewCost;
+	_slowTick.viewCycles = viewCycles;
+	// 가장 느린 틱이 바뀔 때만 읽음. work 측정이 끝난 뒤라 틱 시간에 안 들어감
+	//   PC 전체 CPU(GetSystemTimes)는 여기서 재지 않음: PC가 바쁠 때 틱 안에서 부르면 Room 스레드가 43~200ms 못 돎 -> Run-Load가 서버 밖에서 잼
+	::GetLocalTime(&_slowTick.at);
 }
 
 void Room::Tick()
@@ -278,7 +285,10 @@ void Room::Tick()
 	mark(2);	// players
 	UpdateMonsters(pkt);
 	mark(3);	// monsters
+	_viewCost = ViewCost{};		// 값 초기화: 멤버를 전부 기본값(0)으로. UpdateView가 한 명씩 더함
+	const uint64 viewStartCycles = ThreadCycles();	// 사이클(시스템 호출)은 views 앞뒤로만. 사람마다 부르지 않음
 	UpdateViews(pkt);
+	const uint64 viewCycles = ThreadCycles() - viewStartCycles;
 	mark(4);	// views
 	FlushHpChanges();	// 시야 다음: 이번 틱에 새로 보인 사람은 S_SPAWN에 지금 HP가 이미 실려 있음
 	mark(5);	// hp
@@ -293,7 +303,7 @@ void Room::Tick()
 	if (workUs > _workTimeMaxUs)
 		_workTimeMaxUs = workUs;
 	RecordTickCost(static_cast<int64>(workUs), part, partLock, ThreadCpuUs() - cpuStartUs, cpuStart, ::GetCurrentProcessorNumber(),
-		_viewSpawned + _viewDespawned - viewBefore, ThreadCycles() - tickStartCycles, flushCycles, flushStats, partLog);
+		_viewSpawned + _viewDespawned - viewBefore, ThreadCycles() - tickStartCycles, flushCycles, flushStats, partLog, viewCycles);
 
 	// 입장 대기 목록: work(틱 일)와 섞이지 않게 기록 다음에. 다음 틱 예약(now) 전에 해야 예약 시각이 이만큼 밀리지 않음
 	DrainPendingEnters();
@@ -326,7 +336,8 @@ void Room::LogStats(uint64 now)
 		<< ", monster moves " << _monsterMovesSent << " (" << _monsterSendPolicy->Name() << ")"
 		<< ", players " << _players.size() << ", monsters " << _monsters.size()
 		<< ", sent " << _sentPackets << " packets " << (_sentBytes / 1024) << " KB"
-		<< ", interval max " << (_intervalMaxUs / 1000.0) << "ms";	// 맨 끝에 붙임 -> 앞부분 모양이 그대로라 Run-Load.ps1이 그대로 읽음
+		<< ", interval max " << (_intervalMaxUs / 1000.0) << "ms"
+		<< ", channel " << _channel;	// 맨 끝에 붙임 -> 앞부분 모양이 그대로라 Run-Load.ps1이 그대로 읽음
 
 	// 틱 7조각 + 가장 느린 틱 (Run-Load.ps1의 [Room] tick 정규식은 "tick (숫자)," 모양이라 아래 두 줄에는 안 걸림)
 	//   LogLine을 이름 있는 변수로 만들어서 for문으로 이어 붙임 -> 블록 끝에서 소멸하며 한 줄로 출력
@@ -356,7 +367,7 @@ void Room::LogStats(uint64 now)
 				<< " write max " << (_tickStats.logWrite[i].maxUs / 1000.0);
 			any = true;
 		}
-		line << ") ms";
+		line << ") ms, channel " << _channel;
 	}
 	{
 		const SlowTick& s = _slowTick;
@@ -398,6 +409,16 @@ void Room::LogStats(uint64 now)
 			any = true;
 		}
 		line << ") ms";
+
+		// 그 틱이 끝난 시각 (process.csv의 time, machine_cpu_pct, outgame_cores, bots_cores와 맞춰 봄)
+		//   snprintf: %02d = 두 자리, 빈 자리는 0 (9시 -> "09")
+		char at[16];
+		::snprintf(at, sizeof(at), "%02d:%02d:%02d.%03d", s.at.wHour, s.at.wMinute, s.at.wSecond, s.at.wMilliseconds);
+
+		// views 조각 안: select(고르기 + 항목 넣기) / send(MakeSendBuffer + SendTo), 합과 한 명 최대 + views 동안 CPU를 쓴 비율
+		line << ", views (select " << (s.view.selectUs / 1000.0) << " max " << (s.view.selectMaxUs / 1000.0)
+			<< ", send " << (s.view.sendUs / 1000.0) << " max " << (s.view.sendMaxUs / 1000.0) << ") ms busy " << busyPercent(s.viewCycles, s.partUs[4]) << "%";
+		line << ", at " << at << ", channel " << _channel;
 	}
 	_tickStats = TickStats{};
 	_slowTick = SlowTick{};
@@ -697,6 +718,7 @@ void Room::UpdateViews(const Protocol::S_MOVE& tickMoves)
 //   보내는 순서: S_DESPAWN -> S_SPAWN -> S_MOVE (새로 보인 것은 S_SPAWN에 지금 위치가 있어서 S_MOVE에 안 넣음)
 void Room::UpdateView(const PlayerRef& player, const Protocol::S_MOVE& tickMoves)
 {
+	const int64 startUs = NowUs();	// 측정: select / send 두 조각 (NowUs는 시스템 호출이 아니라 가벼움)
 	const float x = player->GetPosInfo()->x();
 	const float z = player->GetPosInfo()->z();
 	const float enterSq = VIEW_ENTER_RADIUS * VIEW_ENTER_RADIUS;
@@ -746,12 +768,14 @@ void Room::UpdateView(const PlayerRef& player, const Protocol::S_MOVE& tickMoves
 	_viewSpawned += spawnPkt.objects_size();
 	_viewDespawned += despawnPkt.object_ids_size();
 
+	const int64 sendStartUs = NowUs();
 	if (despawnPkt.object_ids_size() > 0)
 		SendTo(player, ClientPacketHandler::MakeSendBuffer(despawnPkt));
 	if (spawnPkt.objects_size() > 0)
 		SendSpawns(player, spawnPkt);
 	if (movePkt.moves_size() > 0)
 		SendMoves(player, movePkt);
+	_viewCost.Add(sendStartUs - startUs, NowUs() - sendStartUs);
 }
 
 // DB 줄 -> Room 줄 입구. 다음 틱까지 여유가 있고 기다리는 사람이 없으면 바로 (한가할 때는 예전과 같음)
@@ -795,11 +819,16 @@ void Room::ProcessEnter(PlayerRef player)
 
 	const int64 startUs = NowUs();	// 입장 구간: DB 줄이 넘긴 뒤 이 줄에서 기다린 시간 + 이 함수의 처리 시간
 
+	const bool firstEnter = (player->entered == false);	// 첫 입장(DB 줄이 넘김)인지, 다른 방에서 옮겨 온 건지(MoveTo)
+	player->entered = true;
+	player->OnEnterRoom(_tick);	// 들고 온 쿨타임을 이 방의 틱으로
+
 	const uint64 myId = player->GetObjectId();
 	_players[myId] = player;
 	_grid.Add(player);
 
-	// 1. 나에게: 내 캐릭터 정보
+	// 1. 나에게: 첫 입장이면 내 캐릭터 정보 전부, 옮겨 온 거면 방이 바뀌었다는 것만 (인벤토리 등은 클라가 이미 들고 있음)
+	if (firstEnter)
 	{
 		Protocol::S_ENTER_GAME pkt;
 		pkt.set_success(true);
@@ -821,6 +850,10 @@ void Room::ProcessEnter(PlayerRef player)
 		}
 		SendTo(player, ClientPacketHandler::MakeSendBuffer(pkt));
 	}
+	else
+	{
+		SendChangeRoom(player, Protocol::CHANGE_ROOM_RESULT_SUCCESS);
+	}
 	_enterStats.enterPkt.Add(NowUs() - startUs);	// Enter 비용 ①
 
 	// 2. 시야: 주변을 나에게, 나를 주변에게 (방 전체가 아니라 들어오는 반경 안만). 안에서 ②~⑤를 잼
@@ -835,6 +868,9 @@ void Room::ProcessEnter(PlayerRef player)
 	session->FlushSend();
 	_enterStats.flush.Add(NowUs() - doneUs);	// Enter 비용 ⑥ (run에는 안 들어감 -> run은 기준선과 같은 범위)
 
+	if (firstEnter == false)
+		return;		// 아래는 접속에 걸린 시간 통계 (C_ENTER_GAME을 받은 때부터) -> 옮겨 온 사람은 안 셈
+
 	// 입장 구간 기록 (송신 대기는 이제 0. 같은 줄 모양을 유지해서 기준선과 바로 비교)
 	_enterStats.db.Add(session->enterLoadedUs - session->enterRecvUs);
 	_enterStats.roomWait.Add(startUs - session->enterLoadedUs);
@@ -843,30 +879,110 @@ void Room::ProcessEnter(PlayerRef player)
 	_enterStats.total.Add(doneUs - session->enterRecvUs);
 }
 
-void Room::Leave(PlayerRef player)
+// 방에서 빼기만 (저장, 채널 인원은 부르는 쪽에서). 방에 없는 플레이어면 아무것도 안 함
+void Room::RemovePlayer(const PlayerRef& player)
 {
 	const uint64 id = player->GetObjectId();
-	if (_players.erase(id) > 0)
-	{
-		// 나를 보던 사람에게만 S_DESPAWN + 그 사람의 시야 목록에서 나를 지움
-		Protocol::S_DESPAWN pkt;
-		pkt.add_object_ids(id);
-		SendBufferRef sendBuffer = ClientPacketHandler::MakeSendBuffer(pkt);
-		ForEachViewer(*player, [&](const PlayerRef& viewer)
-			{
-				if (viewer == player)
-					return;		// 나가는 본인은 제외
-				viewer->EraseVisible(id);
-				SendTo(viewer, sendBuffer);
-			});
+	if (_players.erase(id) == 0)
+		return;
 
-		_grid.Remove(player);	// ForEachViewer가 끝난 뒤에 (도는 중에 칸 목록을 바꾸면 안 됨)
+	// 나를 보던 사람에게만 S_DESPAWN + 그 사람의 시야 목록에서 나를 지움
+	Protocol::S_DESPAWN pkt;
+	pkt.add_object_ids(id);
+	SendBufferRef sendBuffer = ClientPacketHandler::MakeSendBuffer(pkt);
+	ForEachViewer(*player, [&](const PlayerRef& viewer)
+		{
+			if (viewer == player)
+				return;		// 나가는 본인은 제외
+			viewer->EraseVisible(id);
+			SendTo(viewer, sendBuffer);
+		});
+
+	_grid.Remove(player);	// ForEachViewer가 끝난 뒤에 (도는 중에 칸 목록을 바꾸면 안 됨)
+}
+
+void Room::Leave(PlayerRef player)
+{
+	// 퇴장이 줄에서 기다리는 사이 다른 방으로 옮겨 갔으면(MoveTo), 그 방에 넘기고 여기서는 손대지 않음
+	//   안 넘기면 이 채널 인원을 두 번 빼고(HandleChangeChannel에서 이미 뺌) 새 채널 인원은 안 빠짐 + 두 방이 player를 같이 만짐
+	//   새 방의 줄은 [Enter] -> [Leave] 순서: Enter는 끊긴 세션이라 건너뛰고, Leave가 저장과 인원 빼기를 한 번만 함
+	RoomRef room = player->GetRoom();
+	if (room != nullptr && room.get() != this)
+	{
+		LogLine() << "[Room] leave forwarded: player " << player->GetObjectId() << ", channel " << _channel << " -> " << room->GetChannel();
+		room->DoAsync(&Room::Leave, player);
+		return;
 	}
+
+	RemovePlayer(player);
 
 	// 방에 없었어도(Enter보다 Leave가 먼저 온 경우) 저장 + 접속 목록 정리는 반드시
 	//   안 보내면 DB 줄의 접속 목록에 계속 남아서 그 계정이 다시 못 들어옴
 	//   값은 지금 복사해서 넘김 (DB 줄은 이 복사본만 봄 -> Player를 같이 만지지 않음)
 	GDBRouter->RequestLeave(player->ToCharacterData());
+
+	// 채널 인원에서 뺌 (Leave는 배정된 플레이어마다 꼭 한 번 -> 배정 한 번에 빼기 한 번)
+	GRoomManager->ReleaseField(_channel);
+}
+
+// C_CHANGE_CHANNEL: 옮겨도 되는지 검사하고 새 채널로 넘김 (거절이면 이유를 본인에게)
+void Room::HandleChangeChannel(PlayerRef player, int32 channel)
+{
+	if (_players.count(player->GetObjectId()) == 0)
+		return;		// 줄에서 기다리는 사이 나감
+	if (channel == _channel)
+		return SendChangeRoom(player, Protocol::CHANGE_ROOM_RESULT_SAME);
+	if (player->IsDead())
+		return SendChangeRoom(player, Protocol::CHANGE_ROOM_RESULT_DEAD);	// 부활 예약(DoTimer)이 이 방에 걸려 있음 -> 옮기면 못 살아남
+	if (_tick < player->changeChannelReadyTick)
+		return SendChangeRoom(player, Protocol::CHANGE_ROOM_RESULT_COOLDOWN);
+
+	// 맨 마지막 검사: 성공하면 새 채널 인원이 이미 +1이라, 이 뒤로는 거절하지 않음
+	RoomRef to = GRoomManager->JoinField(channel);
+	if (to == nullptr)
+		return SendChangeRoom(player, Protocol::CHANGE_ROOM_RESULT_NOT_FOUND);
+
+	player->changeChannelReadyTick = _tick + CHANGE_CHANNEL_COOLDOWN_TICKS;	// MoveTo 전에: 다른 쿨타임과 같이 새 방으로 넘어감. 거절되면 안 씀
+	MoveTo(player, to);
+	GRoomManager->ReleaseField(_channel);	// 옛 채널 인원 -1
+}
+
+// 이 방에서 빼서 다른 방으로 넘김 (저장은 안 함). 채널 인원은 부르는 쪽에서
+//   순서: 이 방의 정리를 전부 끝낸 뒤 SetRoom -> 그 뒤로 이 방은 player의 상태를 만지지 않음 (두 방이 동시에 만지는 순간이 없음)
+//   옮기는 동안에는 어느 방의 _players에도 없지만, Enter 일감이 PlayerRef를 복사해 들고 있어서 객체는 안 사라짐
+void Room::MoveTo(const PlayerRef& player, const RoomRef& to)
+{
+	RemovePlayer(player);
+	CancelFlush(player);
+	player->OnLeaveRoom(_tick);
+	player->SetRoom(to);	// 여기부터 패킷과 끊김 처리는 새 방의 줄로
+	to->DoAsync(&Room::Enter, player);
+}
+
+// 이 방의 "틱 끝에 보낼 세션" 목록에서 뺌
+//   flushPending은 한 방만 만진다는 전제라, 그대로 두면 옮긴 뒤에 두 방이 같이 만짐
+//   이미 PushSend한 패킷은 세션 큐에 그대로 있고, 새 방의 ProcessEnter가 FlushSend할 때 순서대로 먼저 나감
+void Room::CancelFlush(const PlayerRef& player)
+{
+	GameSessionRef session = player->GetSession();
+	if (session == nullptr || session->flushPending == false)
+		return;
+
+	session->flushPending = false;
+	auto it = std::find(_pendingFlush.begin(), _pendingFlush.end(), session);
+	if (it != _pendingFlush.end())
+		_pendingFlush.erase(it);
+}
+
+// 방 옮기기 결과를 본인에게. 거절은 옛 방이, 성공은 새 방이 보냄 -> 어느 쪽이든 _channel = 지금 있는 채널
+void Room::SendChangeRoom(const PlayerRef& player, Protocol::ChangeRoomResult result)
+{
+	Protocol::S_CHANGE_ROOM pkt;
+	pkt.set_result(result);
+	pkt.set_channel(_channel);
+	if (result == Protocol::CHANGE_ROOM_RESULT_SUCCESS)
+		*pkt.mutable_player() = player->GetObjectInfo();
+	SendTo(player, ClientPacketHandler::MakeSendBuffer(pkt));
 }
 
 void Room::SetSaveInterval(uint64 seconds)
@@ -1448,6 +1564,9 @@ void Room::GiveExp(uint64 killerId, int32 amount)
 		upPkt.set_object_id(killerId);
 		upPkt.set_level(killer->GetLevel());
 		BroadcastToViewers(*killer, ClientPacketHandler::MakeSendBuffer(upPkt));	// 처치자 본인 포함
+
+		// 파티 줄이 들고 있는 레벨 복사본을 맞춤 -> 파티 중이면 파티원 전원에게 S_PARTY_INFO (파티 창의 레벨)
+		GPartyQueue->DoAsync(&PartyQueue::UpdateLevel, killerId, killer->GetLevel());
 	}
 }
 
@@ -1844,4 +1963,18 @@ void Room::FlushSends(FlushStats& out)
 
 	GSendRouter->RequestFlush(std::move(_pendingFlush));	// 목록째 옮김 (shared_ptr 복사 없음)
 	_pendingFlush.clear();	// 옮겨진 뒤 상태를 확실히 빈 목록으로 (다음 틱에 다시 채움)
+}
+
+// ==================== 파티 ====================
+
+// C_PARTY_INVITE: 대상이 내 화면에 보이는지는 방만 알 수 있음 (visible은 Room 줄 안에서만 만짐) -> 그것만 확인해서 파티 줄로
+//   검사 순서와 응답은 전부 PartyQueue::HandleInvite 한 곳에 (여기서 거절하지 않음)
+void Room::HandlePartyInvite(PlayerRef player, uint64 targetId)
+{
+	const uint64 myId = player->GetObjectId();
+	if (_players.count(myId) == 0)
+		return;		// 줄에 들어오기 전에 나감
+
+	const bool visible = player->visible.count(targetId) > 0;
+	GPartyQueue->DoAsync(&PartyQueue::HandleInvite, myId, targetId, visible);
 }

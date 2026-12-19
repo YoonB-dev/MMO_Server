@@ -45,6 +45,9 @@
     <ClCompile Include="Grid.cpp">
       <Filter>Game</Filter>
     </ClCompile>
+    <ClCompile Include="Party.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
     <ClCompile Include="GameSessionManager.cpp">
       <Filter>Session</Filter>
     </ClCompile>
@@ -60,8 +63,17 @@
     <ClCompile Include="DBQueue.cpp">
       <Filter>Game</Filter>
     </ClCompile>
+    <ClCompile Include="RoomManager.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="PartyQueue.cpp">
+      <Filter>Game</Filter>
+    </ClCompile>
     <ClCompile Include="SendQueue.cpp">
       <Filter>Game</Filter>
+    </ClCompile>
+    <ClCompile Include="LogWriter.cpp">
+      <Filter>Utils</Filter>
     </ClCompile>
     <ClCompile Include="Enum.pb.cc">
       <Filter>Packet\Generated</Filter>
@@ -101,6 +113,9 @@
     <ClInclude Include="Drop.h">
       <Filter>Game</Filter>
     </ClInclude>
+    <ClInclude Include="Party.h">
+      <Filter>Game</Filter>
+    </ClInclude>
     <ClInclude Include="GameSessionManager.h">
       <Filter>Session</Filter>
     </ClInclude>
@@ -116,10 +131,19 @@
     <ClInclude Include="DBQueue.h">
       <Filter>Game</Filter>
     </ClInclude>
+    <ClInclude Include="RoomManager.h">
+      <Filter>Game</Filter>
+    </ClInclude>
+    <ClInclude Include="PartyQueue.h">
+      <Filter>Game</Filter>
+    </ClInclude>
     <ClInclude Include="SendQueue.h">
       <Filter>Game</Filter>
     </ClInclude>
     <ClInclude Include="LogLine.h">
+      <Filter>Utils</Filter>
+    </ClInclude>
+    <ClInclude Include="LogWriter.h">
       <Filter>Utils</Filter>
     </ClInclude>
     <ClInclude Include="Enum.pb.h">

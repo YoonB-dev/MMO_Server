@@ -52,6 +52,17 @@ public:
 	float	botSpotZ = 0.f;
 	bool	botStopped = false;		// --bot-attack: 사거리 안이라 멈춤 입력을 보냈는지
 	int64	botAttackUs = 0;		// --bot-attack: 마지막으로 공격을 보낸 시각
+	set<uint64>		partySeen;			// --party-invite / --party-reject-test: 한 번이라도 본 다른 플레이어 (같은 사람을 두 번 줄 세우지 않게)
+	deque<uint64>	partyInviteQueue;	// --party-invite: 아직 초대 안 한 다른 플레이어 (S_SPAWN 순서)
+	int64			partyInviteUs = 0;	// --party-invite: 마지막으로 초대를 보낸 시각 (서버 쿨타임 1초보다 넉넉히 1.5초 간격)
+	bool			partyRejectSent = false;	// --party-reject-test: 거절 묶음을 보냈는지 (한 번만)
+	uint64			partyId = 0;		// S_PARTY_INFO로 받은 내 파티 (0 = 없음). --party-invite-in-party가 봄
+	bool			partyLeaveSent = false;	// --party-leave-at: 탈퇴를 보냈는지 (한 번만)
+	bool			partyKickSent = false;	// --party-kick-at: 강퇴 요청 묶음을 보냈는지 (한 번만)
+	bool			partyLeadSent = false;	// --party-lead-at: 위임 요청 묶음을 보냈는지 (한 번만)
+	bool			changeChannelSent = false;	// --change-channel: 채널 옮기기를 보냈는지 (한 번만)
+	int32			channel = 0;		// S_CHANGE_ROOM으로 받은 지금 채널 (0 = 아직 모름)
+	int32			homeChannel = 0;	// --change-channel-return: 처음 들어간 채널 (NOT_FOUND 답으로 알게 됨)
 
 private:
 	int32 _clientId = 0;	// 이 프로세스 안에서 1, 2, 3 ... (로그 구분용)
@@ -70,6 +81,19 @@ extern bool GDodgeTest;	// --dodge-test: chase-test 후 나를 노린 몬스터 
 extern bool GDeathTest;	// --death-test: chase-test 후 몬스터에게 맞아 죽으면, 죽은 상태에서 이동/공격을 보냄 (거절 확인)
 extern bool GChatTest;	// --chat-test: 입장 후 거절될 채팅 3개(빈 문자열, 101글자, 줄바꿈) + 주변 "hello" + 바로 방 "again"(쿨타임 거절)
 extern bool GChatReply;	// --chat-reply: 다른 사람의 주변 채팅을 처음 받으면 방 전체로 "reply"
+extern bool GPartyInvite;		// --party-invite: S_SPAWN으로 본 다른 플레이어를 S_PING마다 한 명씩 초대 (1.5초 간격)
+extern bool GPartyRejectTest;	// --party-reject-test: 처음 본 다른 플레이어 X로 자기 자신 / 없는 id / X / 바로 X 또 (SELF, NOT_FOUND, SENT, COOLDOWN)
+extern bool GPartyInviteInParty;	// --party-invite-in-party: --party-invite와 같지만 내가 파티에 들어간 뒤에만 보냄 (파티원 초대 = NOT_LEADER 확인용)
+// --party-reply: 초대 팝업(S_PARTY_INVITE)을 받으면 바로 할 답 (None = 답 안 함 -> 만료)
+enum class PartyReply { None, Accept, Decline };
+extern PartyReply GPartyReply;
+extern int32 GPartyLeaveAt;		// --party-leave-at N: S_PARTY_INFO의 파티가 N명 이상이 되면 한 번 탈퇴 (0 = 안 함)
+extern int32 GPartyKickAt;		// --party-kick-at N: 파티가 N명 이상이 되면 한 번 강퇴 요청 묶음 (자기 자신, 없는 id, 마지막 파티원. 0 = 안 함)
+extern int32 GPartyLeadAt;		// --party-lead-at N: 파티가 N명 이상이 되면 한 번 위임 요청 묶음 (자기 자신, 없는 id, 마지막 파티원. 0 = 안 함)
+extern int32 GChangeChannel;			// --change-channel N: 한 번 없는 채널 -> N번 채널로 옮기기 요청 (0 = 안 함)
+extern int32 GChangeChannelAtParty;	// --change-channel-at-party M: 입장할 때 말고 파티가 M명 이상이 됐을 때 옮김 (0 = 입장할 때)
+extern bool GChangeChannelReturn;	// --change-channel-return: 옮긴 뒤 S_PING(1초)마다 처음 채널로 돌아가기 요청 (5초 동안 COOLDOWN, 그 뒤 SUCCESS)
+extern bool GChangeChannelQuit;		// --change-channel-quit: --change-channel을 보내자마자 끊음 (서버 방 줄에 [옮기기] -> [퇴장]이 같이 서게)
 extern bool GPickupTest;	// --pickup-test: S_PING(1초)마다 C_PICKUP (서버가 주울 게 있으면 가장 가까운 것을 줌)
 extern bool GMoveItemTest;	// --move-item-test: 인벤토리에 젤리 50/10, 검 2개가 생기면 옮기기 / 바꾸기 / 합치기 / 거절 3종을 보냄
 extern bool GBot;		// --bot: 부하 테스트용. ±GBotArea 안의 무작위 지점을 계속 돌아다니고, 받은 패킷마다 찍는 로그는 끔
