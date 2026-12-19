@@ -114,7 +114,7 @@ Assert-ServerAlive
 ### DummyClient 옵션
 
 ```
-DummyClient.exe [--count N] [--ip 127.0.0.1] [--port 7777] [--account-prefix dummy] [--auth-host localhost] [--auth-port 7100] [--token T] [--no-ping] [--monster-log] [--chase-test] [--turn-test] [--flee-test] [--attack-test] [--ranged-test] [--dodge-test] [--death-test]
+DummyClient.exe [--count N] [--ip 127.0.0.1] [--port 7777] [--account-prefix dummy] [--auth-host localhost] [--auth-port 7100] [--token T] [--character-id N] [--no-ping] [--input-test] [--move-test] [--monster-log] [--chase-test] [--turn-test] [--flee-test] [--attack-test] [--ranged-test] [--dodge-test] [--death-test] [--chat-test] [--chat-reply] [--pickup-test] [--move-item-test] [--party-invite] [--party-reject-test] [--party-invite-in-party] [--party-reply accept|decline] [--party-leave-at N] [--party-kick-at N] [--party-lead-at N] [--change-channel N] [--change-channel-at-party M] [--change-channel-return] [--change-channel-quit] [--bot] [--bot-attack] [--area M]
 ```
 
 | 옵션 | 기본값 | 설명 |
