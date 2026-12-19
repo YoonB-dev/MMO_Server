@@ -66,6 +66,10 @@ powershell -ExecutionPolicy Bypass -File .\Test\Run-Test.ps1 -All
 | `PartySetLeader` | 3명(A 파티장, B, C)이 되는 순간 A, B가 위임 요청 묶음(자기 자신, 없는 id, 마지막 파티원 C) -> A는 `SELF`, `TARGET_NOT_FOUND`, C에게 위임 성공(전원 `S_PARTY_INFO leader=C`, 순서 그대로). B는 `NOT_LEADER` x3 |
 | `Channel` | (서버 `--channels 2`) 사람이 적은 채널부터 입장(A 1, B 2, C 1, D 2), 몬스터는 채널마다 3마리. 다른 채널의 스폰 / 주변 채팅 / 전체 채팅은 안 오고, 채널 2의 요청은 채널 2에서 처리(B의 답장을 D가 받음). B, D가 나가면 다음 사람은 채널 2 |
 | `PartyChannels` | (서버 `--channels 2`) 채널 1의 A + C, 채널 2의 B + D가 각각 파티 -> 번호가 다름 (파티 줄은 서버에 하나). B가 끊기면 그 파티만 해체되고 A, C는 그대로 |
+| `ChangeChannel` | (서버 `--channels 2`) 채널 1의 C가 채널 2로 옮김: 없는 채널 `NOT_FOUND` -> `SUCCESS` -> 같은 채널 `SAME`. C는 채널 2의 몬스터(4~6)와 B가 보이고, A에게서는 사라짐. 다음 입장은 채널 1, C가 끊긴 뒤에는 채널 2 (인원이 같이 옮겨졌는지) |
+| `ChangeChannelCooldown` | (서버 `--channels 2`) 채널 2로 옮긴 뒤 1초마다 채널 1로 돌아가기 요청 -> 5초 동안 `COOLDOWN` (4번 이상), 그 뒤 `SUCCESS`. 돌아온 채널 1의 몬스터(1~3)가 다시 보임 |
+| `ChangeChannelDisconnect` | (서버 `--channels 2`) 50명이 채널 옮기기를 보내자마자 끊김 x 2번 -> 전원 저장, 서버 생존, 다음 두 명이 채널 1, 2로 입장 (두 채널 인원이 모두 0). 퇴장이 옮긴 방으로 넘어간 횟수(서버 `leave forwarded`)는 매번 달라서 판정하지 않음 |
+| `PartyChangeChannel` | (서버 `--channels 2`) 채널 1의 A + B가 파티 -> A만 채널 2로 옮겨도 파티가 그대로. A가 채널 2에서 D를 초대하면 채널 1의 B까지 3명 모두 `S_PARTY_INFO members=3` |
 | `PartyLevelUp` | (레벨업 필요 경험치 5, 몬스터 HP 400, 몬스터 공격 1로 덮어씀) 4명 파티 중 3명이 같은 몬스터를 처치 -> 처치자가 1 -> 3레벨, 파티원 전원이 새 레벨이 든 `S_PARTY_INFO`를 다시 받음 (`PARTY_LEVELS <id>:<레벨>`) |
 | `AuthFlow` | 아웃게임 서버: 가입(201 / 중복 409 / 형식 400) -> 로그인 실패 401(틀린 비밀번호와 없는 아이디가 같은 응답) -> 로그인(JWT claims iss/aud/sub, 15분) -> refresh 회전 -> 옛 refresh 재사용 시 401 + 계정 토큰 전부 폐기 -> logout 뒤 refresh 401 |
 
@@ -135,6 +139,10 @@ DummyClient.exe [--count N] [--ip 127.0.0.1] [--port 7777] [--account-prefix dum
 | `--party-leave-at N` | 끔 | S_PARTY_INFO의 파티가 N명 이상이 되면 한 번 탈퇴 (`C_PARTY_LEAVE sent`) |
 | `--party-kick-at N` | 끔 | S_PARTY_INFO의 파티가 N명 이상이 되면 한 번 강퇴 요청 묶음: 자기 자신 -> 없는 id -> 목록의 마지막 파티원 (`C_PARTY_KICK sent x3`) |
 | `--party-lead-at N` | 끔 | S_PARTY_INFO의 파티가 N명 이상이 되면 한 번 위임 요청 묶음: 자기 자신 -> 없는 id -> 목록의 마지막 파티원 (`C_PARTY_SET_LEADER sent x3`) |
+| `--change-channel N` | 끔 | 입장하면 한 번 채널 옮기기: 없는 채널 999 -> N (`NOT_FOUND`, `SUCCESS`). 성공하면 N으로 또 요청 (`SAME`) |
+| `--change-channel-at-party M` | 입장할 때 | `--change-channel`을 입장할 때 말고 파티가 M명 이상이 됐을 때 보냄 |
+| `--change-channel-return` | 끔 | `--change-channel`로 옮긴 뒤, 처음 채널로 돌아갈 때까지 S_PING(1초)마다 요청 (ping을 끄면 안 보냄) |
+| `--change-channel-quit` | 끔 | `--change-channel` 대신 없는 채널 요청 100개 + 옮기기 1개를 한 번에 보내고 바로 끊음 (서버 방 줄에 옮기기와 퇴장이 같이 서게) |
 | `--party-reject-test` | 끔 | 처음 본 다른 플레이어 X로 파티 초대 묶음: 자기 자신 -> 없는 id -> X -> 바로 X 또 (`SELF`, `TARGET_NOT_FOUND`, `INVITE_SENT`, `COOLDOWN`) |
 
 로그 형식은 `[Client <번호>] <내용>`이고, 한 줄씩 통째로 출력돼서 여러 세션이 동시에 찍어도 섞이지 않는다.
