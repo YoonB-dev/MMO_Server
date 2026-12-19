@@ -227,21 +227,48 @@ public:
 	// 죽음 = HP 0. 따로 상태를 두지 않음 (HP와 상태가 어긋날 일이 없게)
 	bool	IsDead() { return GetStatInfo()->hp() == 0; }
 
-	// 시작 위치에서 다시 살아남: 정지, HP 가득, MP 절반. 패킷은 Room이 보냄
-	void Revive()
+	// 제자리에 멈춤: 이동 상태와 아직 적용 안 한 입력까지 지움 (위치, 바라보는 방향은 그대로). 패킷은 Room이 보냄
+	void StopMove()
 	{
 		Protocol::MoveInfo* moveInfo = GetMoveInfo();
 		moveInfo->set_dir_x(0.f);
 		moveInfo->set_dir_z(0.f);
 		moveInfo->set_speed(0.f);
 		moveInfo->set_state(Protocol::MOVE_STATE_IDLE);
-		moveInfo->mutable_pos_info()->set_x(SPAWN_X);
-		moveInfo->mutable_pos_info()->set_z(SPAWN_Z);
 
 		lastInput.dirX = 0.f;	// seq는 그대로 (클라가 이어서 보내는 번호)
 		lastInput.dirZ = 0.f;
 		hasNewInput = false;
+	}
 
+	// 다른 방으로 옮기기 직전 (Room::MoveTo): 옛 방에만 맞는 값을 지움. 위치, HP, 인벤토리 등은 그대로 들고 감
+	//   moveTick / moveIndex는 "그 방의 이번 틱 이동 목록에서 몇 번째"라 짝이 되는 목록이 사라짐 -> 0으로 (이번 틱에 안 움직인 것으로)
+	//   멈추는 이유: 옮기는 사이에 온 "멈춤" 입력은 버려질 수 있어서, 안 멈추면 새 방에서 혼자 계속 달림
+	//   쿨타임: 틱 번호는 방마다 따로 셈 (던전은 0부터) -> tick(옛 방의 지금 틱)을 빼서 "남은 틱"으로 바꿈. OnEnterRoom이 되돌림
+	void OnLeaveRoom(uint64 tick)
+	{
+		visible.clear();
+		_visiblePlayerCount = 0;
+		StopMove();
+		inputCount = 0;
+		moveTick = 0;
+		hpDirty = false;
+		ForEachReadyTick([tick](uint64& t) { t = (t > tick) ? t - tick : 0; });	// 이미 끝난 쿨타임은 0 (uint64라 그냥 빼면 아주 큰 수)
+	}
+
+	// 방에 들어온 직후 (Room::ProcessEnter): "남은 틱" + tick(새 방의 지금 틱) = 새 방 기준의 쿨타임
+	//   첫 입장은 전부 0(남은 것 없음)이라 "지금부터 가능"이 됨 -> 첫 입장과 옮겨 온 것을 나눌 필요가 없음
+	void OnEnterRoom(uint64 tick)
+	{
+		ForEachReadyTick([tick](uint64& t) { t += tick; });
+	}
+
+	// 시작 위치에서 다시 살아남: 정지, HP 가득, MP 절반. 패킷은 Room이 보냄
+	void Revive()
+	{
+		StopMove();
+		GetPosInfo()->set_x(SPAWN_X);
+		GetPosInfo()->set_z(SPAWN_Z);
 		GetStatInfo()->set_hp(MAX_HP);
 		mp = MAX_MP / 2;
 	}
@@ -272,6 +299,10 @@ public:
 	}
 
 public:
+	// --- 방 (Room의 JobQueue 안에서만 접근 -> 락 없음) ---
+	bool		entered = false;		// 한 번이라도 방에 들어갔는지. Room::ProcessEnter가 첫 입장(S_ENTER_GAME)과 옮겨 온 것(S_CHANGE_ROOM)을 가름
+	uint64		changeChannelReadyTick = 0;	// 이 틱부터 다시 채널을 바꿀 수 있음
+
 	// --- 이동 입력 (Room의 JobQueue 안에서만 접근 -> 락 없음) ---
 	MoveInput	lastInput;				// 마지막으로 받아들인 입력: 매 틱 이 방향으로 이동 + seq로 순서 검사
 	bool		hasNewInput = false;	// 이번 틱에 적용할 새 입력이 있는지 (있으면 이번 S_MOVE에 바로 실림)
@@ -334,6 +365,18 @@ public:
 
 	// --- 채팅 (Room의 JobQueue 안에서만 접근 -> 락 없음) ---
 	uint64	chatReadyTick = 0;	// 이 틱부터 다시 채팅 가능 (도배 방지). 0 = 바로 가능
+
+private:
+	// "이 틱부터 가능" 값 전부에 func. 쿨타임이 새로 생기면 여기에 한 줄 (빠뜨리면 방을 옮길 때 그 쿨타임만 옛 방 틱으로 남음)
+	template<typename Func>
+	void ForEachReadyTick(Func&& func)
+	{
+		for (auto& [skillId, t] : skillReadyTick)
+			func(t);
+		func(pickupReadyTick);
+		func(chatReadyTick);
+		func(changeChannelReadyTick);
+	}
 
 private:
 	USE_LOCK;							// _room 전용 (나머지 멤버는 Room 줄 안에서만 만져서 락 없음)

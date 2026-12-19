@@ -26,6 +26,17 @@ RoomRef RoomManager::AssignField()
 	return best->room;
 }
 
+// channel은 클라가 보낸 값이라 아무 숫자나 올 수 있음 -> 범위를 먼저 확인 (안 하면 _fields 밖을 읽음)
+RoomRef RoomManager::JoinField(int32 channel)
+{
+	WRITE_LOCK;
+	if (channel < 1 || channel > static_cast<int32>(_fields.size()))
+		return nullptr;
+	Field& field = _fields[channel - 1];
+	field.players++;
+	return field.room;
+}
+
 void RoomManager::ReleaseField(int32 channel)
 {
 	WRITE_LOCK;

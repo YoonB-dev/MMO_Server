@@ -7,7 +7,8 @@ class RoomManager
 public:
 	void	AddField(RoomRef room);			// main에서만 (워커 스레드가 뜨기 전). 채널 번호 순서대로 1부터
 	RoomRef	AssignField();					// 사람이 가장 적은 채널을 골라 한 명 더함 (DB 줄: 캐릭터를 불러온 뒤)
-	void	ReleaseField(int32 channel);	// 한 명 뺌 (Room::Leave, 또는 배정하고 입장 못 했을 때)
+	RoomRef	JoinField(int32 channel);		// 그 번호의 채널에 한 명 더함. 없는 번호면 nullptr (Room 줄: 클라가 고른 채널로 옮길 때)
+	void	ReleaseField(int32 channel);	// 한 명 뺌 (Room::Leave, 다른 채널로 옮긴 뒤, 또는 배정하고 입장 못 했을 때)
 	RoomRef	DefaultField();					// 채널 1 (방을 못 찾을 때)
 
 private:

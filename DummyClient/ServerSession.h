@@ -60,6 +60,9 @@ public:
 	bool			partyLeaveSent = false;	// --party-leave-at: 탈퇴를 보냈는지 (한 번만)
 	bool			partyKickSent = false;	// --party-kick-at: 강퇴 요청 묶음을 보냈는지 (한 번만)
 	bool			partyLeadSent = false;	// --party-lead-at: 위임 요청 묶음을 보냈는지 (한 번만)
+	bool			changeChannelSent = false;	// --change-channel: 채널 옮기기를 보냈는지 (한 번만)
+	int32			channel = 0;		// S_CHANGE_ROOM으로 받은 지금 채널 (0 = 아직 모름)
+	int32			homeChannel = 0;	// --change-channel-return: 처음 들어간 채널 (NOT_FOUND 답으로 알게 됨)
 
 private:
 	int32 _clientId = 0;	// 이 프로세스 안에서 1, 2, 3 ... (로그 구분용)
@@ -87,6 +90,10 @@ extern PartyReply GPartyReply;
 extern int32 GPartyLeaveAt;		// --party-leave-at N: S_PARTY_INFO의 파티가 N명 이상이 되면 한 번 탈퇴 (0 = 안 함)
 extern int32 GPartyKickAt;		// --party-kick-at N: 파티가 N명 이상이 되면 한 번 강퇴 요청 묶음 (자기 자신, 없는 id, 마지막 파티원. 0 = 안 함)
 extern int32 GPartyLeadAt;		// --party-lead-at N: 파티가 N명 이상이 되면 한 번 위임 요청 묶음 (자기 자신, 없는 id, 마지막 파티원. 0 = 안 함)
+extern int32 GChangeChannel;			// --change-channel N: 한 번 없는 채널 -> N번 채널로 옮기기 요청 (0 = 안 함)
+extern int32 GChangeChannelAtParty;	// --change-channel-at-party M: 입장할 때 말고 파티가 M명 이상이 됐을 때 옮김 (0 = 입장할 때)
+extern bool GChangeChannelReturn;	// --change-channel-return: 옮긴 뒤 S_PING(1초)마다 처음 채널로 돌아가기 요청 (5초 동안 COOLDOWN, 그 뒤 SUCCESS)
+extern bool GChangeChannelQuit;		// --change-channel-quit: --change-channel을 보내자마자 끊음 (서버 방 줄에 [옮기기] -> [퇴장]이 같이 서게)
 extern bool GPickupTest;	// --pickup-test: S_PING(1초)마다 C_PICKUP (서버가 주울 게 있으면 가장 가까운 것을 줌)
 extern bool GMoveItemTest;	// --move-item-test: 인벤토리에 젤리 50/10, 검 2개가 생기면 옮기기 / 바꾸기 / 합치기 / 거절 3종을 보냄
 extern bool GBot;		// --bot: 부하 테스트용. ±GBotArea 안의 무작위 지점을 계속 돌아다니고, 받은 패킷마다 찍는 로그는 끔
